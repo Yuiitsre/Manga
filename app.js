@@ -479,14 +479,16 @@
   async function downloadNextUnreadChapters(count = 5) {
     const d = state.detail;
     if (!d || !d.chapters.length) return;
-    const sorted = [...d.chapters].sort((a, b) => (a.num || 0) - (b.num || 0));
+    const langPool = (!d.chLang || d.chLang === 'ALL') ? d.chapters : d.chapters.filter(c => c.lang === d.chLang);
+    const activePool = langPool.length ? langPool : d.chapters;
+    const sorted = [...activePool].sort((a, b) => (a.num || 0) - (b.num || 0));
     const offlineIds = new Set(state.offlineSummary.map(s => s.chapterId));
     const candidates = sorted.filter(c => !state.readChapters[c.id] && !offlineIds.has(c.id)).slice(0, count);
     if (!candidates.length) {
       toast('All chapters already read or offline');
       return;
     }
-    toast(`Caching ${candidates.length} chapter(s) in max quality…`);
+    toast(`Caching ${candidates.length} chapter(s) (${qualityShortLabel()})…`);
     for (const ch of candidates) {
       await downloadChapterOffline(ch, d.item);
     }
@@ -1340,7 +1342,7 @@
     const fav = isFav(item.id);
     const histEntry = state.history.find(h => h.seriesId === item.id);
     const offlineSet = new Set(state.offlineSummary.map(s => s.chapterId));
-    const { visible, totalChunks, chunk } = getDetailChapterWindow(d);
+    const { visible, filtered, totalChunks, chunk } = getDetailChapterWindow(d);
 
     const primaryLabel = histEntry ? `▶ Resume ${histEntry.chapterLabel.slice(0, 18)}` : (d.chapters.length ? '▶ Start Reading' : (d.loading ? 'Loading Chapters…' : 'Open Mirror'));
     const synLong = item.synopsis && item.synopsis.length > 180;
@@ -1414,43 +1416,47 @@
         ` : ''}
 
         <div class="chapter-toolbar">
-          <div>
-            <strong style="font-size:18px">Chapters (${d.chapters.length})</strong>
-            <div style="font-size:11.5px;color:var(--label3)">Quality: ${esc(qualityShortLabel())}</div>
-          </div>
+          <strong style="font-size:19px;letter-spacing:-0.02em">Chapters (${filtered.length || d.chapters.length})</strong>
           <div style="display:flex;gap:6px">
-            ${d.chapters.length && !d.chapters[0].id.startsWith('gbread:') ? '<button class="mini-action" id="mh-dl-next5">↓ Save 5</button>' : ''}
+            ${filtered.length && !filtered[0].id.startsWith('gbread:') ? '<button class="mini-action" id="mh-dl-next5">↓ Save 5</button>' : ''}
             <button class="mini-action" id="mh-sort-chapters">${d.sortDesc ? 'Newest ↓' : 'Oldest ↑'}</button>
           </div>
         </div>
 
-        <div class="quality-pill-group">
-          ${[
-            { k: 'auto', label: 'Auto Speed' },
-            { k: 'fast', label: 'Fast Load' },
-            { k: 'good', label: 'Good' },
-            { k: 'best', label: 'Best HQ' }
-          ].map(q => `<button class="chip lang-chip ${state.prefs.quality === q.k ? 'active' : ''}" data-set-quality="${q.k}">${q.label}</button>`).join('')}
+        <div class="detail-controls-strip ${availLangs.length <= 1 ? 'single' : ''}">
+          ${availLangs.length > 1 ? `
+            <div class="apple-select-wrap">
+              <span class="apple-select-label">Lang</span>
+              <select class="apple-select" id="mh-lang-select">
+                ${availLangs.map(ln => `<option value="${esc(ln)}" ${d.chLang === ln ? 'selected' : ''}>${esc(ln)} (${langCounts[ln]})</option>`).join('')}
+                <option value="ALL" ${d.chLang === 'ALL' ? 'selected' : ''}>All (${d.chapters.length})</option>
+              </select>
+              <span class="apple-select-caret">▾</span>
+            </div>
+          ` : ''}
+          <div class="apple-select-wrap">
+            <span class="apple-select-label">Quality</span>
+            <select class="apple-select" id="mh-quality-select">
+              <option value="auto" ${state.prefs.quality === 'auto' ? 'selected' : ''}>Auto Speed</option>
+              <option value="fast" ${state.prefs.quality === 'fast' ? 'selected' : ''}>Fast Load</option>
+              <option value="good" ${state.prefs.quality === 'good' ? 'selected' : ''}>Good</option>
+              <option value="best" ${state.prefs.quality === 'best' ? 'selected' : ''}>Best HQ</option>
+            </select>
+            <span class="apple-select-caret">▾</span>
+          </div>
         </div>
 
-        ${availLangs.length > 1 ? `
-          <div class="chip-row" style="padding-top:2px;padding-bottom:6px">
-            <button class="chip lang-chip ${d.chLang === 'ALL' ? 'active' : ''}" data-ch-lang="ALL">All (${d.chapters.length})</button>
-            ${availLangs.map(ln => `<button class="chip lang-chip ${d.chLang === ln ? 'active' : ''}" data-ch-lang="${esc(ln)}">${esc(ln)} (${langCounts[ln]})</button>`).join('')}
-          </div>
-        ` : ''}
-
         ${totalChunks > 1 ? `
-          <div class="chip-row" style="padding-top:2px;padding-bottom:8px">
+          <div class="chip-row" style="padding-top:0;padding-bottom:10px">
             ${Array.from({ length: totalChunks }, (_, i) => {
               const sIdx = i * CH_PAGE_SIZE + 1;
-              const eIdx = Math.min(d.chapters.length, (i + 1) * CH_PAGE_SIZE);
+              const eIdx = Math.min(filtered.length, (i + 1) * CH_PAGE_SIZE);
               return `<button class="chip ${chunk === i ? 'active' : ''}" data-ch-chunk="${i}">${sIdx}–${eIdx}</button>`;
             }).join('')}
           </div>
         ` : ''}
 
-        ${d.chapters.length > 10 ? `
+        ${filtered.length > 18 ? `
           <div style="padding:0 16px 10px">
             <div class="search-input-shell" style="height:36px">
               <input class="search-input" id="mh-ch-filter" type="search" value="${esc(d.chFilter)}" placeholder="Jump to chapter number…" style="font-size:13.5px" />
@@ -1902,6 +1908,25 @@
     if (el.id === 'mh-eb-font' && state.reader) {
       state.prefs.ebookSerif = !state.prefs.ebookSerif;
       saveJson(STORAGE_KEYS.PREFS, state.prefs);
+      render();
+    }
+  });
+
+  document.addEventListener('change', (e) => {
+    const t = e.target;
+    if (t.id === 'mh-lang-select' && state.detail) {
+      state.detail.chLang = t.value;
+      state.detail.chChunk = 0;
+      if (t.value !== 'ALL') {
+        state.prefs.preferredLang = t.value;
+        saveJson(STORAGE_KEYS.PREFS, state.prefs);
+      }
+      render();
+    } else if (t.id === 'mh-quality-select') {
+      state.prefs.quality = t.value;
+      saveJson(STORAGE_KEYS.PREFS, state.prefs);
+      preloadedChapterPages.clear();
+      toast(`Quality: ${qualityShortLabel()}`);
       render();
     }
   });

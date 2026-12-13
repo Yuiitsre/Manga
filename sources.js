@@ -234,23 +234,8 @@
     return adultMode === 'safe' ? list.filter(x => !x.isAdult) : list;
   }
 
-  async function fetchMangaDexDetail(rawId) {
-    // Fetch series metadata AND multi-language chapters feed in parallel (~2x faster load!)
-    const [metaJson, feed] = await Promise.all([
-      netJson(`https://api.mangadex.org/manga/${rawId}?includes[]=cover_art&includes[]=author&includes[]=artist`, {
-        headers: { Accept: 'application/json', 'User-Agent': MDX_UA }
-      }, 6000),
-      netJson(
-        `https://api.mangadex.org/manga/${rawId}/feed?limit=500&order[chapter]=desc&includes[]=scanlation_group`,
-        { headers: { Accept: 'application/json', 'User-Agent': MDX_UA } },
-        6500
-      )
-    ]);
-    if (!metaJson || !metaJson.data) return null;
-    const item = normalizeMangaDexEntry(metaJson.data);
-    const rows = feed?.data || [];
-
-    let chapters = rows
+  function mapMangaDexFeedRows(rows) {
+    return (rows || [])
       .filter(ch => !ch.attributes?.externalUrl)
       .map(ch => {
         const a = ch.attributes || {};
@@ -262,6 +247,7 @@
           rawId: ch.id,
           source: 'MangaDex',
           num: parseFloat(a.chapter) || 0,
+          rawCh: a.chapter || '',
           label,
           lang: normLangCode(a.translatedLanguage || 'en'),
           group,
@@ -269,26 +255,97 @@
           date: (a.publishAt || a.createdAt || '').slice(0, 10)
         };
       });
+  }
 
-    if (!chapters.length && item.title) {
+  function dedupeAndSortChapters(list) {
+    const byKey = new Map();
+    for (const ch of list) {
+      if (!ch || !ch.id) continue;
+      // Deduplicate multiple scanlations of the exact same chapter number within one language,
+      // keeping official/WeebCentral or highest page-count named scanlation
+      const numKey = ch.num > 0 ? String(ch.num) : ch.label.toLowerCase();
+      const key = `${ch.lang || 'EN'}::${numKey}`;
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, ch);
+      } else {
+        const scoreNew = (ch.source === 'WeebCentral' ? 200 : 0) + (ch.group !== 'Community' ? 20 : 0) + (ch.pagesCount || 0);
+        const scoreOld = (existing.source === 'WeebCentral' ? 200 : 0) + (existing.group !== 'Community' ? 20 : 0) + (existing.pagesCount || 0);
+        if (scoreNew > scoreOld) byKey.set(key, ch);
+      }
+    }
+    return Array.from(byKey.values()).sort((a, b) => (b.num || 0) - (a.num || 0));
+  }
+
+  async function fetchMangaDexDetail(rawId, hintTitle = '') {
+    // Fetch metadata, English feed, all-language feed, AND WeebCentral mirror match IN PARALLEL
+    const wcSearchPromise = hintTitle
+      ? queryWeebCentral({ query: hintTitle, adultMode: 'all', limit: 3 }).catch(() => [])
+      : Promise.resolve(null);
+
+    const [metaJson, enFeed, allFeed, preWcHits] = await Promise.all([
+      netJson(`https://api.mangadex.org/manga/${rawId}?includes[]=cover_art&includes[]=author&includes[]=artist`, {
+        headers: { Accept: 'application/json', 'User-Agent': MDX_UA }
+      }, 6000),
+      netJson(
+        `https://api.mangadex.org/manga/${rawId}/feed?limit=500&translatedLanguage[]=en&order[chapter]=desc&includes[]=scanlation_group`,
+        { headers: { Accept: 'application/json', 'User-Agent': MDX_UA } },
+        6500
+      ),
+      netJson(
+        `https://api.mangadex.org/manga/${rawId}/feed?limit=500&order[chapter]=desc&includes[]=scanlation_group`,
+        { headers: { Accept: 'application/json', 'User-Agent': MDX_UA } },
+        6500
+      ),
+      wcSearchPromise
+    ]);
+
+    if (!metaJson || !metaJson.data) return null;
+    const item = normalizeMangaDexEntry(metaJson.data);
+
+    let mdxChapters = [
+      ...mapMangaDexFeedRows(enFeed?.data),
+      ...mapMangaDexFeedRows(allFeed?.data)
+    ];
+
+    // If series has > 500 English chapters on MangaDex, pull the next page in parallel
+    if ((enFeed?.total || 0) > 500) {
+      const enPage2 = await netJson(
+        `https://api.mangadex.org/manga/${rawId}/feed?limit=500&offset=500&translatedLanguage[]=en&order[chapter]=desc&includes[]=scanlation_group`,
+        { headers: { Accept: 'application/json', 'User-Agent': MDX_UA } },
+        6500
+      );
+      if (enPage2?.data) mdxChapters = mdxChapters.concat(mapMangaDexFeedRows(enPage2.data));
+    }
+
+    const enCount = mdxChapters.filter(c => c.lang === 'EN').length;
+    let wcChapters = [];
+
+    // Always complement with WeebCentral when EN chapters are missing, sparse (< 15), or paginated (> 500)
+    if (item.title && (enCount < 15 || (enFeed?.total || 0) > 500)) {
       try {
-        const wcHits = await queryWeebCentral({ query: item.title, adultMode: 'all', limit: 3 });
-        if (wcHits.length) {
+        const wcHits = preWcHits || await queryWeebCentral({ query: item.title, adultMode: 'all', limit: 3 });
+        if (wcHits && wcHits.length) {
           const cleanNeedle = item.title.toLowerCase().replace(/[^a-z0-9]/g, '');
-          const bestWc = wcHits.find(w => w.title.toLowerCase().replace(/[^a-z0-9]/g, '').includes(cleanNeedle.slice(0, 10))) || wcHits[0];
+          const bestWc = wcHits.find(w => {
+            const c = w.title.toLowerCase().replace(/[^a-z0-9]/g, '');
+            return c.includes(cleanNeedle.slice(0, 10)) || cleanNeedle.includes(c.slice(0, 10));
+          }) || wcHits[0];
           const wcDetail = await fetchWeebCentralDetail(`${bestWc.rawId}|${bestWc.slug}`);
-          if (wcDetail && wcDetail.chapters && wcDetail.chapters.length) {
-            chapters = wcDetail.chapters;
-            item.source = `${item.source} + WeebCentral`;
+          if (wcDetail?.chapters?.length) {
+            wcChapters = wcDetail.chapters;
+            item.source = enCount === 0 ? `${item.source} · WeebCentral` : `${item.source} + WeebCentral`;
           }
         }
       } catch (_) {}
     }
 
-    const langSet = Array.from(new Set(chapters.map(c => c.lang).filter(Boolean)));
+    const merged = dedupeAndSortChapters([...wcChapters, ...mdxChapters]);
+    const langSet = Array.from(new Set(merged.map(c => c.lang).filter(Boolean)));
+    langSet.sort((a, b) => (a === 'EN' ? -1 : (b === 'EN' ? 1 : a.localeCompare(b))));
     if (langSet.length) item.languages = langSet;
 
-    return { item, chapters, downloads: [] };
+    return { item, chapters: merged, downloads: [] };
   }
 
   async function fetchMangaDexPages(rawChapterId, quality = 'best') {
@@ -1240,7 +1297,7 @@
 
   async function fetchTitleDetail(item) {
     if (!item || !item.id) return null;
-    if (item.id.startsWith('mdx:')) return await fetchMangaDexDetail(item.id.slice(4));
+    if (item.id.startsWith('mdx:')) return await fetchMangaDexDetail(item.id.slice(4), item.title || '');
     if (item.id.startsWith('wc:')) return await fetchWeebCentralDetail(item.id.slice(3));
     if (item.id.startsWith('iaseries:')) return await fetchArchiveSeriesDetail(item);
     if (item.id.startsWith('ia:')) return await fetchArchiveComicDetail(item.id.slice(3));
