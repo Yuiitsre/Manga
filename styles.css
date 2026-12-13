@@ -128,10 +128,10 @@ button, input, select {
   color: #fff;
 }
 
-/* Segmented Control (Manga | Manhwa | Comics | E-Books) */
+/* Segmented Control (Manga | Manhwa | Comics | 18+ | Books) */
 .seg-bar {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   gap: 3px;
   background: var(--surface2);
   padding: 3px;
@@ -145,14 +145,17 @@ button, input, select {
 .seg-bar.three-col {
   grid-template-columns: repeat(3, 1fr);
 }
+.seg-bar.four-col {
+  grid-template-columns: repeat(4, 1fr);
+}
 
 .seg-btn {
   border: none;
   background: transparent;
   color: var(--label2);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
-  padding: 7px 6px;
+  padding: 7px 4px;
   border-radius: 999px;
   cursor: pointer;
   transition: background 0.18s ease, color 0.18s ease, transform 0.12s ease;
@@ -163,6 +166,11 @@ button, input, select {
   background: var(--surface);
   color: var(--label);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+}
+
+.seg-btn.adult-tab.active {
+  background: var(--rose);
+  color: #FFFFFF;
 }
 
 /* Chips & Filters */
@@ -590,10 +598,16 @@ button, input, select {
 .detail-actions {
   position: relative;
   z-index: 2;
-  display: grid;
-  grid-template-columns: 1fr auto auto;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
   margin-top: 14px;
+}
+
+.detail-actions-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
 }
 
 .detail-synopsis {
@@ -603,6 +617,36 @@ button, input, select {
   font-size: 13px;
   line-height: 1.5;
   color: var(--label2);
+}
+
+.detail-synopsis.clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.text-link-btn {
+  background: none;
+  border: none;
+  padding: 4px 0 0;
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  position: relative;
+  z-index: 2;
+}
+
+.genre-pill-btn {
+  border: 0.5px solid var(--sep);
+  background: var(--surface2);
+  color: var(--label2);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
 }
 
 /* Chapter Rows */

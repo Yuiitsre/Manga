@@ -58,10 +58,13 @@
     offlineSummary: [],         // [{ key, seriesId, seriesTitle, cover, chapterId, chapterLabel, pageCount, bytes, savedAt }]
     offlineJobs: {},            // { [chapterId]: { progress, done, total } }
     detailStack: [],            // stack of detail states for recommendations navigation
-    detail: null,               // { item, loading, chapters, downloads, recs, sortDesc, chFilter, error }
+    detail: null,               // { item, loading, chapters, downloads, recs, sortDesc, chFilter, chChunk, synopsisExpanded, error }
     reader: null,               // { series, chapter, chaptersList, pages, pageUrls, pageIdx, hudVisible, loading, isEbook, ebookHtml, zoomed, error }
     objectUrls: []              // blob URLs to revoke on reader close
   };
+
+  const preloadedChapterPages = new Map();
+  const warmedImageUrls = new Set();
 
   const CACHE_TTL_MS = 25 * 60 * 1000;
   const memCache = loadJson(STORAGE_KEYS.FEED_CACHE, {});
@@ -429,7 +432,7 @@
 
   async function openDetail(item, pushHistory = true) {
     if (pushHistory && state.detail) state.detailStack.push(state.detail);
-    state.detail = {
+    const det = {
       item,
       loading: true,
       chapters: [],
@@ -437,30 +440,42 @@
       recs: [],
       sortDesc: true,
       chFilter: '',
+      chChunk: 0,
+      synopsisExpanded: false,
       error: null
     };
+    state.detail = det;
     syncNavState();
     render();
     window.scrollTo(0, 0);
 
     try {
-      const [detailData, recs] = await Promise.all([
-        window.MangaHubSources.fetchTitleDetail(item),
-        window.MangaHubSources.fetchRecommendationsForItem(item)
-      ]);
-      if (!state.detail) return;
-      if (detailData) {
-        state.detail.item = { ...item, ...detailData.item };
-        state.detail.chapters = detailData.chapters || [];
-        state.detail.downloads = detailData.downloads || [];
+      const detailPromise = window.MangaHubSources.fetchTitleDetail(item).then((detailData) => {
+        if (state.detail !== det) return;
+        if (detailData) {
+          det.item = { ...item, ...detailData.item };
+          det.chapters = detailData.chapters || [];
+          det.downloads = detailData.downloads || [];
+        }
+        det.loading = false;
+        render();
+      });
+
+      const recsPromise = window.MangaHubSources.fetchRecommendationsForItem(item).then((recs) => {
+        if (state.detail !== det) return;
+        det.recs = (recs || []).filter(r => r.title !== item.title).slice(0, 14);
+        if (!det.loading) render();
+      });
+
+      await Promise.allSettled([detailPromise, recsPromise]);
+      if (state.detail === det) {
+        det.loading = false;
+        render();
       }
-      state.detail.recs = (recs || []).filter(r => r.title !== item.title).slice(0, 12);
-      state.detail.loading = false;
-      render();
     } catch (err) {
-      if (!state.detail) return;
-      state.detail.loading = false;
-      state.detail.error = 'Failed to load title chapters.';
+      if (state.detail !== det) return;
+      det.loading = false;
+      det.error = 'Failed to load title chapters.';
       render();
     }
   }
@@ -533,7 +548,10 @@
         return;
       }
 
-      const pages = await window.MangaHubSources.fetchChapterPages(chapter, state.prefs.quality);
+      const cachedPages = preloadedChapterPages.get(chapter.id);
+      const pages = cachedPages && cachedPages.length
+        ? cachedPages
+        : await window.MangaHubSources.fetchChapterPages(chapter, state.prefs.quality);
       if (!state.reader) return;
       if (!pages.length) {
         state.reader.loading = false;
@@ -546,7 +564,8 @@
       recordHistory(seriesItem, chapter, state.reader.pageIdx, pages.length);
       render();
       restoreReaderScrollPosition();
-      prefetchReaderPages(pages, state.reader.pageIdx);
+      scheduleRollingPrefetch(pages, state.reader.pageIdx);
+      maybePreloadNextChapter();
     } catch (_) {
       if (!state.reader) return;
       state.reader.loading = false;
@@ -555,15 +574,56 @@
     }
   }
 
-  function prefetchReaderPages(pages, fromIdx) {
-    if (!Array.isArray(pages)) return;
-    for (let i = fromIdx + 1; i <= Math.min(pages.length - 1, fromIdx + 3); i++) {
-      const pg = pages[i];
-      if (pg?.url) {
-        const pre = new Image();
-        pre.referrerPolicy = 'no-referrer';
-        pre.src = pg.url;
+  function getAdjacentChapter(r, delta) {
+    if (!r || !r.chaptersList || !r.chaptersList.length) return null;
+    const asc = [...r.chaptersList].sort((a, b) => (a.num || 0) - (b.num || 0));
+    const idx = asc.findIndex(c => c.id === r.chapter.id);
+    if (idx < 0) return null;
+    const nextIdx = idx + delta;
+    return (nextIdx >= 0 && nextIdx < asc.length) ? asc[nextIdx] : null;
+  }
+
+  function warmSingleImage(pg) {
+    if (!pg || !pg.url || warmedImageUrls.has(pg.url)) return;
+    warmedImageUrls.add(pg.url);
+    try {
+      const pre = new Image();
+      pre.referrerPolicy = 'no-referrer';
+      pre.decoding = 'async';
+      pre.src = pg.url;
+      if (pre.decode) pre.decode().catch(() => {});
+    } catch (_) {}
+  }
+
+  function scheduleRollingPrefetch(pages, fromIdx, windowSize = 18) {
+    if (!Array.isArray(pages) || !pages.length) return;
+    const end = Math.min(pages.length - 1, fromIdx + windowSize);
+    for (let i = fromIdx + 1; i <= end; i++) {
+      warmSingleImage(pages[i]);
+    }
+  }
+
+  async function maybePreloadNextChapter() {
+    const r = state.reader;
+    if (!r || r.isEbook || !r.pageUrls.length) return;
+    const total = r.pageUrls.length;
+    const nearEnd = r.pageIdx >= Math.floor(total * 0.55) || (total - r.pageIdx) <= 7;
+    if (!nearEnd) return;
+    const nextCh = getAdjacentChapter(r, 1);
+    if (!nextCh || preloadedChapterPages.has(nextCh.id)) return;
+    preloadedChapterPages.set(nextCh.id, []); // mark in-flight
+    try {
+      const nextPages = await window.MangaHubSources.fetchChapterPages(nextCh, state.prefs.quality);
+      if (nextPages && nextPages.length) {
+        preloadedChapterPages.set(nextCh.id, nextPages);
+        for (let i = 0; i < Math.min(6, nextPages.length); i++) warmSingleImage(nextPages[i]);
+        const nextBtn = document.getElementById('mh-ch-next');
+        if (nextBtn) nextBtn.textContent = 'Next Ch. Ready ✓ →';
+      } else {
+        preloadedChapterPages.delete(nextCh.id);
       }
+    } catch (_) {
+      preloadedChapterPages.delete(nextCh.id);
     }
   }
 
@@ -585,17 +645,12 @@
 
   function jumpChapterOffset(delta) {
     const r = state.reader;
-    if (!r || !r.chaptersList.length) return;
-    // chaptersList is normally newest-first, sort ascending by index or num to find previous/next
-    const asc = [...r.chaptersList].sort((a, b) => (a.num || 0) - (b.num || 0));
-    const idx = asc.findIndex(c => c.id === r.chapter.id);
-    if (idx < 0) return;
-    const nextIdx = idx + delta;
-    if (nextIdx < 0 || nextIdx >= asc.length) {
+    const targetCh = getAdjacentChapter(r, delta);
+    if (!targetCh) {
       toast(delta > 0 ? 'Latest chapter reached' : 'First chapter reached');
       return;
     }
-    openChapterReader(asc[nextIdx], r.series, r.chaptersList, 0);
+    openChapterReader(targetCh, r.series, r.chaptersList, 0);
   }
 
   function flipPaged(delta) {
@@ -608,7 +663,8 @@
     r.zoomed = false;
     recordHistory(r.series, r.chapter, r.pageIdx, r.pageUrls.length);
     render();
-    prefetchReaderPages(r.pageUrls, r.pageIdx);
+    scheduleRollingPrefetch(r.pageUrls, r.pageIdx);
+    maybePreloadNextChapter();
   }
 
   /* ===================== NATIVE NAVIGATION HOOKS =========================== */
@@ -668,6 +724,7 @@
   }
 
   function getGenresForMode(mode) {
+    if (mode === 'adult') return window.MangaHubSources.ADULT_GENRES;
     if (mode === 'comics') return window.MangaHubSources.COMIC_GENRES;
     if (mode === 'ebooks') return window.MangaHubSources.EBOOK_GENRES;
     return window.MangaHubSources.MANGADEX_GENRES;
@@ -769,16 +826,17 @@
       <div class="page">
         <header class="top-header">
           <div class="header-row">
-            <h1 class="brand-title">${mode === 'ebooks' ? 'E-Books' : (mode === 'comics' ? 'Comics' : (mode === 'manhwa' ? 'Manhwa' : 'Manga'))}</h1>
-            <button class="chip ${state.prefs.adultMode !== 'safe' ? 'adult-active' : ''}" id="mh-cycle-adult" title="Cycle Content Rating">
-              ${esc(renderAdultPillLabel())}
+            <h1 class="brand-title">${mode === 'ebooks' ? 'E-Books' : (mode === 'adult' ? '18+ Mature' : (mode === 'comics' ? 'Comics' : (mode === 'manhwa' ? 'Manhwa' : 'Manga')))}</h1>
+            <button class="chip ${state.prefs.adultMode !== 'safe' || mode === 'adult' ? 'adult-active' : ''}" id="mh-cycle-adult" title="Cycle Content Rating">
+              ${esc(mode === 'adult' ? '18+ Only' : renderAdultPillLabel())}
             </button>
           </div>
           <div class="seg-bar">
             <button class="seg-btn ${mode === 'manga' ? 'active' : ''}" data-discover-mode="manga">Manga</button>
             <button class="seg-btn ${mode === 'manhwa' ? 'active' : ''}" data-discover-mode="manhwa">Manhwa</button>
             <button class="seg-btn ${mode === 'comics' ? 'active' : ''}" data-discover-mode="comics">Comics</button>
-            <button class="seg-btn ${mode === 'ebooks' ? 'active' : ''}" data-discover-mode="ebooks">E-Books</button>
+            <button class="seg-btn adult-tab ${mode === 'adult' ? 'active' : ''}" data-discover-mode="adult">18+</button>
+            <button class="seg-btn ${mode === 'ebooks' ? 'active' : ''}" data-discover-mode="ebooks">Books</button>
           </div>
         </header>
         <div class="chip-row">
@@ -843,11 +901,12 @@
             </div>
             <button class="btn-primary" id="mh-search-go">Go</button>
           </div>
-          <div class="seg-bar" style="grid-template-columns: repeat(5, 1fr)">
+          <div class="seg-bar" style="grid-template-columns: repeat(6, 1fr)">
             <button class="seg-btn ${state.searchMode === 'all' ? 'active' : ''}" data-search-mode="all">All</button>
             <button class="seg-btn ${state.searchMode === 'manga' ? 'active' : ''}" data-search-mode="manga">Manga</button>
             <button class="seg-btn ${state.searchMode === 'manhwa' ? 'active' : ''}" data-search-mode="manhwa">Manhwa</button>
             <button class="seg-btn ${state.searchMode === 'comics' ? 'active' : ''}" data-search-mode="comics">Comics</button>
+            <button class="seg-btn adult-tab ${state.searchMode === 'adult' ? 'active' : ''}" data-search-mode="adult">18+</button>
             <button class="seg-btn ${state.searchMode === 'ebooks' ? 'active' : ''}" data-search-mode="ebooks">Books</button>
           </div>
         </header>
@@ -933,17 +992,26 @@
     `;
   }
 
-  function renderDetailChapterListOnly() {
-    const d = state.detail;
-    const listEl = document.getElementById('mh-detail-ch-list');
-    if (!d || !listEl) return;
-    const offlineSet = new Set(state.offlineSummary.map(s => s.chapterId));
-    const sortedChapters = [...(d.chapters || [])];
-    if (!d.sortDesc) sortedChapters.reverse();
-    const filteredChapters = d.chFilter.trim()
-      ? sortedChapters.filter(c => c.label.toLowerCase().includes(d.chFilter.trim().toLowerCase()))
-      : sortedChapters;
-    listEl.innerHTML = filteredChapters.length ? filteredChapters.map(ch => {
+  const CH_PAGE_SIZE = 60;
+
+  function getDetailChapterWindow(d) {
+    const sorted = [...(d.chapters || [])];
+    if (!d.sortDesc) sorted.reverse();
+    const filtered = d.chFilter.trim()
+      ? sorted.filter(c => c.label.toLowerCase().includes(d.chFilter.trim().toLowerCase()))
+      : sorted;
+    const chunk = Number(d.chChunk || 0);
+    if (d.chFilter.trim() || chunk < 0 || filtered.length <= CH_PAGE_SIZE) {
+      return { filtered, visible: filtered, totalChunks: 1, chunk: -1 };
+    }
+    const totalChunks = Math.ceil(filtered.length / CH_PAGE_SIZE);
+    const safeChunk = Math.min(chunk, totalChunks - 1);
+    const start = safeChunk * CH_PAGE_SIZE;
+    return { filtered, visible: filtered.slice(start, start + CH_PAGE_SIZE), totalChunks, chunk: safeChunk };
+  }
+
+  function renderDetailChapterRows(visible, offlineSet) {
+    return visible.length ? visible.map(ch => {
       const isRead = !!state.readChapters[ch.id];
       const isOffline = offlineSet.has(ch.id);
       const job = state.offlineJobs[ch.id];
@@ -955,13 +1023,22 @@
       return `
         <div class="chapter-row ${isRead ? 'read' : ''}">
           <div class="chapter-info" data-read-ch="${esc(ch.id)}">
-            <div class="chapter-name">${esc(ch.label)}</div>
+            <div class="chapter-name">${isRead ? '✓ ' : ''}${esc(ch.label)}</div>
             <div class="chapter-meta">${esc(ch.lang)} · ${esc(ch.group)}${ch.date ? ` · ${esc(ch.date)}` : ''}</div>
           </div>
           ${chBtn}
         </div>
       `;
-    }).join('') : '<div class="status-box">No matching chapters found.</div>';
+    }).join('') : '<div class="status-box">No readable chapters on this mirror yet. Tap <strong>Mirrors</strong> above to search alternate sources.</div>';
+  }
+
+  function renderDetailChapterListOnly() {
+    const d = state.detail;
+    const listEl = document.getElementById('mh-detail-ch-list');
+    if (!d || !listEl) return;
+    const offlineSet = new Set(state.offlineSummary.map(s => s.chapterId));
+    const { visible } = getDetailChapterWindow(d);
+    listEl.innerHTML = renderDetailChapterRows(visible, offlineSet);
   }
 
   function renderDetailView() {
@@ -970,21 +1047,17 @@
     const fav = isFav(item.id);
     const histEntry = state.history.find(h => h.seriesId === item.id);
     const offlineSet = new Set(state.offlineSummary.map(s => s.chapterId));
+    const { visible, totalChunks, chunk } = getDetailChapterWindow(d);
 
-    const sortedChapters = [...(d.chapters || [])];
-    if (!d.sortDesc) sortedChapters.reverse();
-    const filteredChapters = d.chFilter.trim()
-      ? sortedChapters.filter(c => c.label.toLowerCase().includes(d.chFilter.trim().toLowerCase()))
-      : sortedChapters;
-
-    const primaryLabel = histEntry ? `Resume ${histEntry.chapterLabel.slice(0, 16)}` : (d.chapters.length ? 'Start Reading' : 'Loading…');
+    const primaryLabel = histEntry ? `▶ Resume ${histEntry.chapterLabel.slice(0, 18)}` : (d.chapters.length ? '▶ Start Reading' : (d.loading ? 'Loading Chapters…' : 'Open Mirror'));
+    const synLong = item.synopsis && item.synopsis.length > 180;
 
     return `
       <div class="page">
         <section class="detail-hero">
           ${item.cover ? `<div class="detail-backdrop" style="background-image:url('${esc(item.cover)}')"></div>` : ''}
           <div class="detail-top-bar">
-            <button class="icon-circle-btn" id="mh-detail-back" aria-label="Back">←</button>
+            <button class="icon-circle-btn" id="mh-detail-back" aria-label="Back">‹</button>
             <div class="badge-row">
               <span class="pill-badge">${esc(item.kind || 'Manga')}</span>
               <span class="pill-badge neutral">${esc(item.source)}</span>
@@ -998,16 +1071,24 @@
               <div class="detail-author">${esc(item.author || '')}${item.year ? ` · ${esc(item.year)}` : ''}</div>
               <div class="badge-row">
                 ${item.status ? `<span class="pill-badge green">${esc(item.status)}</span>` : ''}
-                ${(item.genres || []).slice(0, 4).map(g => `<span class="pill-badge neutral">${esc(g)}</span>`).join('')}
+                ${item.score ? `<span class="pill-badge orange">${esc(item.score)}</span>` : ''}
+              </div>
+              <div class="badge-row" style="margin-top:2px">
+                ${(item.genres || []).slice(0, 4).map(g => `<button class="genre-pill-btn" data-jump-genre="${esc(g)}">${esc(g)}</button>`).join('')}
               </div>
             </div>
           </div>
           <div class="detail-actions">
-            <button class="btn-primary" id="mh-primary-read" ${!d.chapters.length ? 'disabled' : ''}>${esc(primaryLabel)}</button>
-            <button class="btn-secondary" id="mh-toggle-fav">${fav ? '✓ Saved' : '+ Library'}</button>
-            <button class="btn-secondary" id="mh-find-alt" title="Search All Sources">Mirrors</button>
+            <button class="btn-primary" id="mh-primary-read" ${d.loading && !d.chapters.length ? 'disabled' : ''}>${esc(primaryLabel)}</button>
+            <div class="detail-actions-row">
+              <button class="btn-secondary" id="mh-toggle-fav">${fav ? '✓ In Library' : '+ Add to Library'}</button>
+              <button class="btn-secondary" id="mh-find-alt">Switch Mirror</button>
+            </div>
           </div>
-          ${item.synopsis ? `<p class="detail-synopsis">${esc(item.synopsis.slice(0, 320))}${item.synopsis.length > 320 ? '…' : ''}</p>` : ''}
+          ${item.synopsis ? `
+            <p class="detail-synopsis ${d.synopsisExpanded ? '' : 'clamped'}">${esc(item.synopsis)}</p>
+            ${synLong ? `<button class="text-link-btn" id="mh-toggle-syn">${d.synopsisExpanded ? 'Show Less' : 'Read More'}</button>` : ''}
+          ` : ''}
         </section>
 
         ${d.downloads && d.downloads.length ? `
@@ -1028,26 +1109,26 @@
           </div>
         ` : ''}
 
-        ${d.recs && d.recs.length ? `
-          <div class="section-head">
-            <h2 class="section-title">Recommendations</h2>
-            <span class="section-sub">Similar Titles</span>
-          </div>
-          <div class="rail">
-            ${d.recs.map(r => renderPosterCard(r)).join('')}
-          </div>
-        ` : ''}
-
         <div class="chapter-toolbar">
           <div>
-            <strong style="font-size:17px">Chapters (${d.chapters.length})</strong>
-            <div style="font-size:11.5px;color:var(--label3)">Quality: ${state.prefs.quality === 'original' ? 'Original Max Resolution' : 'Data Saver'}</div>
+            <strong style="font-size:18px">Chapters (${d.chapters.length})</strong>
+            <div style="font-size:11.5px;color:var(--label3)">Quality: ${state.prefs.quality === 'original' ? 'Max Lossless Quality' : 'Data Saver'}</div>
           </div>
           <div style="display:flex;gap:6px">
-            ${d.chapters.length && !d.chapters[0].id.startsWith('gbread:') ? '<button class="mini-action" id="mh-dl-next5">Save 5 Offline</button>' : ''}
+            ${d.chapters.length && !d.chapters[0].id.startsWith('gbread:') ? '<button class="mini-action" id="mh-dl-next5">↓ Save 5</button>' : ''}
             <button class="mini-action" id="mh-sort-chapters">${d.sortDesc ? 'Newest ↓' : 'Oldest ↑'}</button>
           </div>
         </div>
+
+        ${totalChunks > 1 ? `
+          <div class="chip-row" style="padding-top:2px;padding-bottom:8px">
+            ${Array.from({ length: totalChunks }, (_, i) => {
+              const sIdx = i * CH_PAGE_SIZE + 1;
+              const eIdx = Math.min(d.chapters.length, (i + 1) * CH_PAGE_SIZE);
+              return `<button class="chip ${chunk === i ? 'active' : ''}" data-ch-chunk="${i}">${sIdx}–${eIdx}</button>`;
+            }).join('')}
+          </div>
+        ` : ''}
 
         ${d.chapters.length > 10 ? `
           <div style="padding:0 16px 10px">
@@ -1057,29 +1138,21 @@
           </div>
         ` : ''}
 
-        ${d.loading ? '<div class="status-box"><div class="spinner"></div><div>Loading chapters &amp; recommendations…</div></div>' : `
+        ${d.loading && !d.chapters.length ? '<div class="status-box"><div class="spinner"></div><div>Loading chapters &amp; mirrors…</div></div>' : `
           <div class="chapter-list" id="mh-detail-ch-list">
-            ${filteredChapters.length ? filteredChapters.map(ch => {
-              const isRead = !!state.readChapters[ch.id];
-              const isOffline = offlineSet.has(ch.id);
-              const job = state.offlineJobs[ch.id];
-              const chBtn = ch.id.startsWith('gbread:') ? '' : (
-                isOffline
-                  ? `<button class="mini-action done" data-del-offline-ch="${esc(ch.id)}">✓ Offline</button>`
-                  : `<button class="mini-action" data-dl-ch="${esc(ch.id)}">${job ? `${job.progress}%` : 'Save'}</button>`
-              );
-              return `
-                <div class="chapter-row ${isRead ? 'read' : ''}">
-                  <div class="chapter-info" data-read-ch="${esc(ch.id)}">
-                    <div class="chapter-name">${esc(ch.label)}</div>
-                    <div class="chapter-meta">${esc(ch.lang)} · ${esc(ch.group)}${ch.date ? ` · ${esc(ch.date)}` : ''}</div>
-                  </div>
-                  ${chBtn}
-                </div>
-              `;
-            }).join('') : '<div class="status-box">No readable chapters on this mirror yet. Tap <strong>Mirrors</strong> above to search alternate sources.</div>'}
+            ${renderDetailChapterRows(visible, offlineSet)}
           </div>
         `}
+
+        ${d.recs && d.recs.length ? `
+          <div class="section-head">
+            <h2 class="section-title">Recommendations</h2>
+            <span class="section-sub">${d.recs.length} Similar Titles</span>
+          </div>
+          <div class="rail">
+            ${d.recs.map(r => renderPosterCard(r)).join('')}
+          </div>
+        ` : ''}
       </div>
     `;
   }
@@ -1147,7 +1220,7 @@
       <div class="reader-controls-row">
         <button class="reader-pill" id="mh-ch-prev">← Prev Ch.</button>
         <button class="reader-pill" id="mh-save-page">Save Page</button>
-        <button class="reader-pill" id="mh-ch-next">Next Ch. →</button>
+        <button class="reader-pill" id="mh-ch-next">${(() => { const n = getAdjacentChapter(r, 1); return n && preloadedChapterPages.get(n.id)?.length ? 'Next Ch. Ready ✓ →' : 'Next Ch. →'; })()}</button>
       </div>
     `;
 
@@ -1191,6 +1264,8 @@
             const labelEl = scrub?.previousElementSibling;
             if (labelEl) labelEl.textContent = `${idx + 1} / ${r.pageUrls.length}`;
             recordHistory(r.series, r.chapter, idx, r.pageUrls.length);
+            scheduleRollingPrefetch(r.pageUrls, idx);
+            maybePreloadNextChapter();
           }
         }
       }
@@ -1250,7 +1325,7 @@
       return;
     }
 
-    const el = t.closest('[data-discover-mode], [data-discover-genre], [data-open-item], [data-resume-series], [data-search-mode], [data-search-src], [data-search-genre], [data-quick-search], [data-lib-sub], [data-del-history], [data-del-offline-ch], [data-open-offline-ch], [data-read-ch], [data-dl-ch], [data-native-dl], [data-rmode], button');
+    const el = t.closest('[data-discover-mode], [data-discover-genre], [data-open-item], [data-resume-series], [data-search-mode], [data-search-src], [data-search-genre], [data-quick-search], [data-lib-sub], [data-del-history], [data-del-offline-ch], [data-open-offline-ch], [data-read-ch], [data-dl-ch], [data-native-dl], [data-rmode], [data-ch-chunk], [data-jump-genre], button');
     if (!el) return;
 
     if (el.id === 'mh-cycle-adult') {
@@ -1363,10 +1438,21 @@
 
     // Detail actions
     if (el.id === 'mh-detail-back') { closeDetail(); return; }
+    if (el.id === 'mh-toggle-syn' && state.detail) { state.detail.synopsisExpanded = !state.detail.synopsisExpanded; render(); return; }
+    if (el.dataset.chChunk != null && state.detail) { state.detail.chChunk = Number(el.dataset.chChunk); render(); return; }
+    if (el.dataset.jumpGenre && state.detail) {
+      const gName = el.dataset.jumpGenre;
+      state.detail = null;
+      state.detailStack = [];
+      state.route = '#/search';
+      syncNavState();
+      runSearch(gName);
+      return;
+    }
     if (el.id === 'mh-toggle-fav' && state.detail) { toggleFav(state.detail.item); return; }
-    if (el.id === 'mh-sort-chapters' && state.detail) { state.detail.sortDesc = !state.detail.sortDesc; render(); return; }
+    if (el.id === 'mh-sort-chapters' && state.detail) { state.detail.sortDesc = !state.detail.sortDesc; state.detail.chChunk = 0; render(); return; }
     if (el.id === 'mh-dl-next5') { downloadNextUnreadChapters(5); return; }
-    if (el.id === 'mh-find-alt' && state.detail) {
+    if ((el.id === 'mh-find-alt' || (el.id === 'mh-primary-read' && state.detail && !state.detail.chapters.length)) && state.detail) {
       const title = state.detail.item.title;
       state.detail = null;
       state.detailStack = [];
@@ -1470,6 +1556,8 @@
     } else if (t.id === 'mh-page-scrubber' && state.reader) {
       const idx = Number(t.value || 0);
       state.reader.pageIdx = idx;
+      scheduleRollingPrefetch(state.reader.pageUrls, idx);
+      maybePreloadNextChapter();
       if (effectiveReaderMode(state.reader.series) === 'vertical') {
         const pgEl = document.getElementById(`mh-page-${idx}`);
         if (pgEl) pgEl.scrollIntoView({ behavior: 'auto', block: 'start' });
