@@ -16,7 +16,8 @@
     READ_CH: 'mh_read_chapters_v1',
     RECENT_Q: 'mh_recent_queries_v1',
     PREFS: 'mh_reader_prefs_v1',
-    FEED_CACHE: 'mh_feed_cache_v1'
+    FEED_CACHE: 'mh_feed_cache_v1',
+    CH_THUMBS: 'mh_ch_thumbs_v2'
   };
 
   const DEFAULT_PREFS = {
@@ -46,6 +47,7 @@
     recentQueries: loadJson(STORAGE_KEYS.RECENT_Q, []),
     discoverGenre: 'all',
     discoverFeed: null,
+    personalizedRail: null,
     discoverLoading: false,
     searchQuery: '',
     searchMode: 'all',          // all | manga | manhwa | comics | ebooks
@@ -65,6 +67,18 @@
 
   const preloadedChapterPages = new Map();
   const warmedImageUrls = new Set();
+  const chapterThumbCache = loadJson(STORAGE_KEYS.CH_THUMBS, {});
+
+  function saveChapterThumb(chId, url) {
+    if (!chId || !url) return;
+    chapterThumbCache[chId] = url;
+    const entries = Object.entries(chapterThumbCache);
+    if (entries.length > 280) {
+      saveJson(STORAGE_KEYS.CH_THUMBS, Object.fromEntries(entries.slice(-260)));
+    } else {
+      saveJson(STORAGE_KEYS.CH_THUMBS, chapterThumbCache);
+    }
+  }
 
   const CACHE_TTL_MS = 25 * 60 * 1000;
   const memCache = loadJson(STORAGE_KEYS.FEED_CACHE, {});
@@ -402,6 +416,57 @@
     state.discoverFeed = feed;
     state.discoverLoading = false;
     if (!state.detail && !state.reader && state.route === '#/discover') render();
+    loadPersonalizedRecs();
+  }
+
+  let recSeedKey = '';
+  async function loadPersonalizedRecs() {
+    const mode = state.prefs.discoverMode;
+    const pool = [...state.history.map(h => h.series).filter(Boolean), ...state.favorites];
+    const seed = pool.find(s => (mode === 'ebooks' ? s.mode === 'ebooks' : (mode === 'adult' ? s.isAdult : s.mode !== 'ebooks'))) || pool[0];
+    if (!seed || !window.MangaHubSources?.fetchRecommendationsForItem) {
+      state.personalizedRail = null;
+      return;
+    }
+    const key = `${mode}:${seed.id}`;
+    if (key === recSeedKey && state.personalizedRail?.items?.length) return;
+    recSeedKey = key;
+    try {
+      const recs = await window.MangaHubSources.fetchRecommendationsForItem(seed);
+      const filtered = (recs || []).filter(r => r.id !== seed.id && r.title !== seed.title).slice(0, 14);
+      if (filtered.length) {
+        state.personalizedRail = {
+          title: `Because You Read ${seed.title.slice(0, 26)}${seed.title.length > 26 ? '…' : ''}`,
+          sub: 'For You',
+          items: filtered
+        };
+        if (!state.detail && !state.reader && state.route === '#/discover' && state.discoverGenre === 'all') {
+          renderDiscoverBodyOnly();
+        }
+      }
+    } catch (_) {}
+  }
+
+  function computeMatchScore(item) {
+    if (!item || (!state.history.length && !state.favorites.length)) return 0;
+    const userGenres = new Set();
+    const userModes = new Set();
+    for (const h of state.history.slice(0, 12)) {
+      if (h.series?.mode) userModes.add(h.series.mode);
+      for (const g of (h.series?.genres || [])) userGenres.add(String(g).toLowerCase());
+    }
+    for (const f of state.favorites.slice(0, 12)) {
+      if (f.mode) userModes.add(f.mode);
+      for (const g of (f.genres || [])) userGenres.add(String(g).toLowerCase());
+    }
+    let score = userModes.has(item.mode) ? 78 : 68;
+    let overlap = 0;
+    for (const g of (item.genres || [])) {
+      if (userGenres.has(String(g).toLowerCase())) overlap++;
+    }
+    score += Math.min(18, overlap * 7);
+    if (item.source === 'MangaDex' && overlap > 0) score += 2;
+    return Math.min(99, score);
   }
 
   async function runSearch(overrideQuery) {
@@ -708,14 +773,16 @@
   /* ===================== UI RENDERERS ====================================== */
 
   function renderPosterCard(item, subtitleOverride) {
-    const coverSrc = item.cover || '';
+    const coverSrc = item.coverThumb || item.cover || '';
     const adultTag = item.isAdult ? '<span class="poster-tag adult">18+</span>' : `<span class="poster-tag">${esc(item.kind || 'Manga')}</span>`;
+    const matchPct = computeMatchScore(item);
+    const matchTag = matchPct >= 82 ? `<span class="poster-match">${matchPct}% Match</span>` : '';
     return `
       <div class="poster-card" data-open-item="${esc(item.id)}">
         <div class="poster-frame">
-          ${coverSrc ? `<img src="${esc(coverSrc)}" referrerpolicy="no-referrer" loading="lazy" alt="${esc(item.title)}" onerror="this.style.opacity='0.2'"/>` : ''}
+          ${coverSrc ? `<img src="${esc(coverSrc)}" referrerpolicy="no-referrer" loading="lazy" decoding="async" alt="${esc(item.title)}" onload="this.classList.add('loaded')" onerror="this.classList.add('loaded');this.style.opacity='0.22'"/>` : ''}
           ${adultTag}
-          ${item.rating === 'erotica' || item.rating === 'pornographic' ? '' : ''}
+          ${matchTag}
         </div>
         <div class="poster-title">${esc(item.title)}</div>
         <div class="poster-sub">${esc(subtitleOverride || item.source || item.author || '')}</div>
@@ -764,7 +831,7 @@
             ${recentHist.map(h => `
               <div class="poster-card" data-resume-series="${esc(h.seriesId)}">
                 <div class="poster-frame">
-                  <img src="${esc(h.series.cover || '')}" referrerpolicy="no-referrer" loading="lazy" alt="${esc(h.series.title)}"/>
+                  <img src="${esc(h.series.coverThumb || h.series.cover || '')}" referrerpolicy="no-referrer" loading="lazy" decoding="async" onload="this.classList.add('loaded')" onerror="this.classList.add('loaded');this.style.opacity='0.22'" alt="${esc(h.series.title)}"/>
                   <span class="poster-tag">${esc(h.chapterLabel.slice(0, 14))}</span>
                 </div>
                 <div class="poster-title">${esc(h.series.title)}</div>
@@ -797,7 +864,11 @@
         `;
       }
 
-      for (const rail of rails) {
+      const effectiveRails = (state.personalizedRail && state.personalizedRail.items?.length && state.discoverGenre === 'all')
+        ? [state.personalizedRail, ...rails]
+        : rails;
+
+      for (const rail of effectiveRails) {
         bodyHtml += `
           <div class="section-head">
             <h2 class="section-title">${esc(rail.title)}</h2>
@@ -827,9 +898,12 @@
         <header class="top-header">
           <div class="header-row">
             <h1 class="brand-title">${mode === 'ebooks' ? 'E-Books' : (mode === 'adult' ? '18+ Mature' : (mode === 'comics' ? 'Comics' : (mode === 'manhwa' ? 'Manhwa' : 'Manga')))}</h1>
-            <button class="chip ${state.prefs.adultMode !== 'safe' || mode === 'adult' ? 'adult-active' : ''}" id="mh-cycle-adult" title="Cycle Content Rating">
-              ${esc(mode === 'adult' ? '18+ Only' : renderAdultPillLabel())}
-            </button>
+            <div style="display:flex;gap:6px;align-items:center">
+              <button class="chip" id="mh-surprise-pick" title="Random Pick">Pick</button>
+              <button class="chip ${state.prefs.adultMode !== 'safe' || mode === 'adult' ? 'adult-active' : ''}" id="mh-cycle-adult" title="Cycle Content Rating">
+                ${esc(mode === 'adult' ? '18+ Only' : renderAdultPillLabel())}
+              </button>
+            </div>
           </div>
           <div class="seg-bar">
             <button class="seg-btn ${mode === 'manga' ? 'active' : ''}" data-discover-mode="manga">Manga</button>
@@ -841,7 +915,7 @@
         </header>
         <div class="chip-row">
           ${genres.map(g => `
-            <button class="chip ${state.discoverGenre === g.id ? 'active' : ''}" data-discover-genre="${esc(g.id)}">${esc(g.name)}</button>
+            <button class="chip ${g.forceAdult ? 'adult-chip' : ''} ${state.discoverGenre === g.id ? 'active' : ''}" data-discover-genre="${esc(g.id)}">${esc(g.name)}</button>
           `).join('')}
         </div>
         <div id="mh-discover-body">${bodyHtml}</div>
@@ -915,7 +989,7 @@
             const label = src === 'all' ? 'All Sources' : (src === 'mangadex' ? 'MangaDex' : (src === 'weebcentral' ? 'WeebCentral' : 'Archive Comics'));
             return `<button class="chip ${state.searchSource === src ? 'active' : ''}" data-search-src="${src}">${label}</button>`;
           }).join('')}
-          ${genres.slice(1, 10).map(g => `<button class="chip ${state.searchGenre === g.id ? 'active' : ''}" data-search-genre="${esc(g.id)}">${esc(g.name)}</button>`).join('')}
+          ${genres.slice(1, 10).map(g => `<button class="chip ${g.forceAdult ? 'adult-chip' : ''} ${state.searchGenre === g.id ? 'active' : ''}" data-search-genre="${esc(g.id)}">${esc(g.name)}</button>`).join('')}
         </div>
         ${resultsHtml}
       </div>
@@ -1011,10 +1085,12 @@
   }
 
   function renderDetailChapterRows(visible, offlineSet) {
+    const fallbackThumb = state.detail?.item?.coverThumb || state.detail?.item?.cover || '';
     return visible.length ? visible.map(ch => {
       const isRead = !!state.readChapters[ch.id];
       const isOffline = offlineSet.has(ch.id);
       const job = state.offlineJobs[ch.id];
+      const thumbUrl = ch.thumb || chapterThumbCache[ch.id] || fallbackThumb;
       const chBtn = ch.id.startsWith('gbread:') ? '' : (
         isOffline
           ? `<button class="mini-action done" data-del-offline-ch="${esc(ch.id)}">✓ Offline</button>`
@@ -1022,6 +1098,7 @@
       );
       return `
         <div class="chapter-row ${isRead ? 'read' : ''}">
+          <img class="chapter-thumb" data-ch-thumb="${esc(ch.id)}" src="${esc(thumbUrl)}" referrerpolicy="no-referrer" loading="lazy" decoding="async" data-read-ch="${esc(ch.id)}" alt="" onerror="this.style.opacity='0.22'"/>
           <div class="chapter-info" data-read-ch="${esc(ch.id)}">
             <div class="chapter-name">${isRead ? '✓ ' : ''}${esc(ch.label)}</div>
             <div class="chapter-meta">${esc(ch.lang)} · ${esc(ch.group)}${ch.date ? ` · ${esc(ch.date)}` : ''}</div>
@@ -1032,6 +1109,59 @@
     }).join('') : '<div class="status-box">No readable chapters on this mirror yet. Tap <strong>Mirrors</strong> above to search alternate sources.</div>';
   }
 
+  let chThumbObserver = null;
+  function attachChapterThumbHydrator() {
+    if (chThumbObserver) { chThumbObserver.disconnect(); chThumbObserver = null; }
+    const d = state.detail;
+    const listEl = document.getElementById('mh-detail-ch-list');
+    if (!d || !listEl || !window.MangaHubSources?.fetchChapterThumbnail) return;
+    if (typeof IntersectionObserver === 'undefined') return;
+
+    const queue = [];
+    let inFlight = 0;
+
+    function pump() {
+      while (inFlight < 2 && queue.length) {
+        const job = queue.shift();
+        if (!document.body.contains(job.img) || state.detail !== d) continue;
+        inFlight++;
+        window.MangaHubSources.fetchChapterThumbnail(job.ch).then((url) => {
+          if (url && document.body.contains(job.img) && state.detail === d) {
+            saveChapterThumb(job.ch.id, url);
+            job.ch.thumb = url;
+            job.img.src = url;
+            job.img.style.opacity = '1';
+          }
+        }).catch(() => {}).finally(() => {
+          inFlight--;
+          pump();
+        });
+      }
+    }
+
+    chThumbObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const img = entry.target;
+        chThumbObserver.unobserve(img);
+        const chId = img.dataset.chThumb;
+        const ch = d.chapters.find(c => c.id === chId);
+        if (ch && !ch.thumb && !chapterThumbCache[chId]) {
+          queue.push({ img, ch });
+        }
+      }
+      pump();
+    }, { rootMargin: '220px' });
+
+    listEl.querySelectorAll('img.chapter-thumb[data-ch-thumb]').forEach((img) => {
+      const chId = img.dataset.chThumb;
+      const ch = d.chapters.find(c => c.id === chId);
+      if (ch && !ch.thumb && !chapterThumbCache[chId]) {
+        chThumbObserver.observe(img);
+      }
+    });
+  }
+
   function renderDetailChapterListOnly() {
     const d = state.detail;
     const listEl = document.getElementById('mh-detail-ch-list');
@@ -1039,6 +1169,7 @@
     const offlineSet = new Set(state.offlineSummary.map(s => s.chapterId));
     const { visible } = getDetailChapterWindow(d);
     listEl.innerHTML = renderDetailChapterRows(visible, offlineSet);
+    attachChapterThumbHydrator();
   }
 
   function renderDetailView() {
@@ -1285,6 +1416,7 @@
     }
     if (state.detail) {
       app.innerHTML = renderDetailView();
+      attachChapterThumbHydrator();
       return;
     }
     if (state.route === '#/search') app.innerHTML = renderSearchView();
@@ -1328,6 +1460,17 @@
     const el = t.closest('[data-discover-mode], [data-discover-genre], [data-open-item], [data-resume-series], [data-search-mode], [data-search-src], [data-search-genre], [data-quick-search], [data-lib-sub], [data-del-history], [data-del-offline-ch], [data-open-offline-ch], [data-read-ch], [data-dl-ch], [data-native-dl], [data-rmode], [data-ch-chunk], [data-jump-genre], button');
     if (!el) return;
 
+    if (el.id === 'mh-surprise-pick') {
+      const pool = [
+        ...(state.personalizedRail?.items || []),
+        ...(state.discoverFeed?.rails || []).flatMap(r => r.items)
+      ];
+      if (!pool.length) { toast('Loading catalog…'); return; }
+      const pick = pool[Math.floor(Math.random() * pool.length)];
+      if (pick) openDetail(pick);
+      return;
+    }
+
     if (el.id === 'mh-cycle-adult') {
       const seq = ['safe', 'all', 'adult'];
       state.prefs.adultMode = seq[(seq.indexOf(state.prefs.adultMode) + 1) % seq.length];
@@ -1357,6 +1500,7 @@
     if (el.dataset.openItem) {
       const all = [
         ...(state.discoverFeed?.spotlight ? [state.discoverFeed.spotlight] : []),
+        ...(state.personalizedRail?.items || []),
         ...(state.discoverFeed?.rails || []).flatMap(r => r.items),
         ...state.searchResults,
         ...state.favorites,

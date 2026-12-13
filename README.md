@@ -1,11 +1,12 @@
-# Manga & Comics (`Yuiitsre/Manga`) — DownByIt Extension
+# Manga & Comics (`Yuiitsre/Manga` v2.0.0) — DownByIt Extension
 
 Apple-inspired Manga, Manhwa, Comics, and E-Books reader and downloader extension for **DownByIt**.
 
-## Features
-- **Separated World Catalogs:** Dedicated **Manga**, **Manhwa**, **Comics**, and **E-Books** feeds + search powered by MangaDex v5 (95k+ titles), WeebCentral (official PNG chapters), Internet Archive Comics (58k+ `.cbz`/`.pdf` runs + HD BookReader), AniList Recommendations, Gutendex (70k+ `.epub`/`.pdf`/HTML books), and OpenLibrary.
-- **Highest Resolution Reading & Offline Cache:** Reads lossless original resolution pages (`data` / full PNGs / Archive `scale=1`) and caches full chapters in `IndexedDB` for instant offline reading — plus 1-tap `.cbz`, `.cbr`, `.pdf`, and `.epub` downloads via DownByIt's native multi-connection engine.
-- **Flexible Pro Reader:** Seamless **Vertical (Webtoon)** scroll, **Horizontal (R → L)** Manga mode, **Horizontal (L → R)** Comic mode, double-tap zoom, fit width/screen, themeable backgrounds, **18+ Content Filter** (`Safe`, `18+ On`, `Adult Only`), Reading History with individual & bulk delete, and host Light/Dark/OLED theme sync.
+## Features (v2.0.0)
+- **Separated World Catalogs & Per-Category 18+ Genres:** Dedicated **Manga**, **Manhwa**, **Comics**, **18+ Mature**, and **E-Books** feeds + search powered by MangaDex v5, WeebCentral, Internet Archive Comics & Adult Erotica/Books, AniList Recommendations, and Gutendex — including explicit `18+` genres directly inside Manga, Manhwa, Comics, and Books.
+- **Organized Comic Series & Volumes:** Groups multi-volume comic runs (Invincible, Batman & DC, Spider-Man & Marvel, Image & Indie, 18+ Heavy Metal & Cherry) into clean Series collections with ordered Volumes, direct `.cbz`/`.pdf` downloads, and HD BookReader streaming.
+- **Fast Posters & Chapter Thumbnails:** Uses fast `.256.jpg` thumbnails with smooth fade-in on Discover/Search grids and displays visual page-1/volume thumbnails on every chapter row.
+- **Smart Personalization & Predictive Reader:** `"Because You Read <Title>"` personalized rails, `% Match` scores on posters, `Pick` surprise shuffle, 18-page rolling lookahead prefetcher, 55% next-chapter predictive preloader, Vertical/Manga R→L/Comic L→R modes, `IndexedDB` offline cache, Reading History, and host Light/Dark/OLED theme sync.
 
 ## Install in DownByIt
 1. Open **Settings → Extensions → Enable Extensions → Add Extension**.
