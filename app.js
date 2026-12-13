@@ -1,0 +1,1423 @@
+(() => {
+  'use strict';
+
+  /* ==========================================================================
+   * Manga & Comics — DownByIt Extension (app.js)
+   * - Apple Books / HIG UI with full Light / Dark / OLED theme sync
+   * - Manga, Manhwa, Comics (main focus) + E-Books (secondary)
+   * - Lossless Max Quality Reader: Vertical Webtoon, Horizontal LTR & Manga RTL
+   * - Offline Chapter Storage (IndexedDB) + Direct CBZ/PDF/EPUB Downloads
+   * - History (delete single or all), Favorites, Genres, 18+ Filter & Recommendations
+   * ========================================================================== */
+
+  const STORAGE_KEYS = {
+    FAVS: 'mh_favorites_v1',
+    HISTORY: 'mh_history_v1',
+    READ_CH: 'mh_read_chapters_v1',
+    RECENT_Q: 'mh_recent_queries_v1',
+    PREFS: 'mh_reader_prefs_v1',
+    FEED_CACHE: 'mh_feed_cache_v1'
+  };
+
+  const DEFAULT_PREFS = {
+    discoverMode: 'manga',      // manga | manhwa | comics | ebooks
+    adultMode: 'safe',          // safe | all | adult
+    readerMode: 'auto',         // auto | vertical | ltr | rtl
+    fitMode: 'width',           // width | screen
+    readerBg: 'black',          // black | dark | paper
+    quality: 'original',        // original | saver
+    ebookFontPx: 17,
+    ebookSerif: true
+  };
+
+  function loadJson(key, fb) {
+    try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : fb; } catch (_) { return fb; }
+  }
+  function saveJson(key, val) {
+    try { localStorage.setItem(key, JSON.stringify(val)); } catch (_) {}
+  }
+
+  const state = {
+    route: '#/discover',
+    prefs: { ...DEFAULT_PREFS, ...loadJson(STORAGE_KEYS.PREFS, {}) },
+    favorites: loadJson(STORAGE_KEYS.FAVS, []),
+    history: loadJson(STORAGE_KEYS.HISTORY, []),
+    readChapters: loadJson(STORAGE_KEYS.READ_CH, {}),
+    recentQueries: loadJson(STORAGE_KEYS.RECENT_Q, []),
+    discoverGenre: 'all',
+    discoverFeed: null,
+    discoverLoading: false,
+    searchQuery: '',
+    searchMode: 'all',          // all | manga | manhwa | comics | ebooks
+    searchSource: 'all',        // all | mangadex | weebcentral | archive
+    searchGenre: 'all',
+    searchResults: [],
+    searchLoading: false,
+    searchDone: false,
+    librarySubTab: 'favorites', // favorites | offline | history
+    offlineSummary: [],         // [{ key, seriesId, seriesTitle, cover, chapterId, chapterLabel, pageCount, bytes, savedAt }]
+    offlineJobs: {},            // { [chapterId]: { progress, done, total } }
+    detailStack: [],            // stack of detail states for recommendations navigation
+    detail: null,               // { item, loading, chapters, downloads, recs, sortDesc, chFilter, error }
+    reader: null,               // { series, chapter, chaptersList, pages, pageUrls, pageIdx, hudVisible, loading, isEbook, ebookHtml, zoomed, error }
+    objectUrls: []              // blob URLs to revoke on reader close
+  };
+
+  const CACHE_TTL_MS = 25 * 60 * 1000;
+  const memCache = loadJson(STORAGE_KEYS.FEED_CACHE, {});
+
+  /* ===================== HOST THEME SYNC =================================== */
+
+  function applyHostTheme(themeObj) {
+    const t = themeObj || (window.DownByIt && window.DownByIt.getTheme ? window.DownByIt.getTheme() : null);
+    if (!t || typeof t !== 'object') return;
+    const mode = t.mode || (t.isDark ? 'dark' : 'light');
+    document.documentElement.setAttribute('data-theme', mode);
+    const s = document.documentElement.style;
+    if (t.background) s.setProperty('--bg', t.background);
+    if (t.surface) s.setProperty('--surface', t.surface);
+    if (t.surfaceSecondary) s.setProperty('--surface2', t.surfaceSecondary);
+    if (t.accent) s.setProperty('--accent', t.accent);
+    if (t.labelPrimary) s.setProperty('--label', t.labelPrimary);
+    if (t.labelSecondary) s.setProperty('--label2', t.labelSecondary);
+  }
+
+  window.addEventListener('downbyit-theme-changed', (e) => applyHostTheme(e.detail));
+
+  /* ===================== INDEXEDDB OFFLINE CHAPTER STORE =================== */
+
+  const OfflineDB = {
+    dbPromise: null,
+    open() {
+      if (this.dbPromise) return this.dbPromise;
+      this.dbPromise = new Promise((resolve, reject) => {
+        const req = indexedDB.open('MangaHubOfflineV1', 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('chapters')) {
+            db.createObjectStore('chapters', { keyPath: 'chapterId' });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      return this.dbPromise;
+    },
+    async putChapter(record) {
+      const db = await this.open();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction('chapters', 'readwrite');
+        tx.objectStore('chapters').put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    },
+    async getChapter(chapterId) {
+      const db = await this.open();
+      return new Promise((resolve) => {
+        const tx = db.transaction('chapters', 'readonly');
+        const req = tx.objectStore('chapters').get(chapterId);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      });
+    },
+    async deleteChapter(chapterId) {
+      const db = await this.open();
+      return new Promise((resolve) => {
+        const tx = db.transaction('chapters', 'readwrite');
+        tx.objectStore('chapters').delete(chapterId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    },
+    async deleteSeries(seriesId) {
+      const all = await this.listSummaries();
+      const targets = all.filter(x => x.seriesId === seriesId);
+      for (const t of targets) await this.deleteChapter(t.chapterId);
+    },
+    async listSummaries() {
+      const db = await this.open();
+      return new Promise((resolve) => {
+        const tx = db.transaction('chapters', 'readonly');
+        const req = tx.objectStore('chapters').getAll();
+        req.onsuccess = () => {
+          const rows = (req.result || []).map(r => ({
+            chapterId: r.chapterId,
+            seriesId: r.seriesId,
+            seriesTitle: r.seriesTitle,
+            cover: r.cover,
+            source: r.source,
+            chapterLabel: r.chapterLabel,
+            pageCount: r.blobs ? r.blobs.length : 0,
+            bytes: r.bytes || 0,
+            savedAt: r.savedAt || 0,
+            seriesSnapshot: r.seriesSnapshot
+          }));
+          resolve(rows.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0)));
+        };
+        req.onerror = () => resolve([]);
+      });
+    }
+  };
+
+  async function refreshOfflineIndex() {
+    try {
+      state.offlineSummary = await OfflineDB.listSummaries();
+    } catch (_) {
+      state.offlineSummary = [];
+    }
+  }
+
+  /* ===================== HELPERS =========================================== */
+
+  function esc(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function toast(msg) {
+    if (window.DownByIt && window.DownByIt.showToast) window.DownByIt.showToast(msg);
+  }
+
+  function proxyImg(url, referer) {
+    if (!url) return '';
+    if (window.DownByIt && window.DownByIt.proxyUrl) {
+      return window.DownByIt.proxyUrl(url, referer || '');
+    }
+    return url;
+  }
+
+  function formatMb(bytes) {
+    const mb = Number(bytes || 0) / (1024 * 1024);
+    return mb < 1 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${mb.toFixed(1)} MB`;
+  }
+
+  function isFav(seriesId) {
+    return state.favorites.some(f => f.id === seriesId);
+  }
+
+  function toggleFav(item) {
+    if (!item || !item.id) return;
+    if (isFav(item.id)) {
+      state.favorites = state.favorites.filter(f => f.id !== item.id);
+      toast('Removed from Library');
+    } else {
+      state.favorites = [{ ...item, savedAt: Date.now() }, ...state.favorites];
+      toast('Saved to Library');
+    }
+    saveJson(STORAGE_KEYS.FAVS, state.favorites);
+    render();
+  }
+
+  function recordHistory(series, chapter, pageIdx = 0, totalPages = 1) {
+    if (!series || !chapter) return;
+    const entry = {
+      seriesId: series.id,
+      series: { ...series },
+      chapterId: chapter.id,
+      chapterLabel: chapter.label,
+      pageIdx,
+      totalPages,
+      updatedAt: Date.now()
+    };
+    state.history = [entry, ...state.history.filter(h => h.seriesId !== series.id)].slice(0, 100);
+    state.readChapters[chapter.id] = Date.now();
+    saveJson(STORAGE_KEYS.HISTORY, state.history);
+    saveJson(STORAGE_KEYS.READ_CH, state.readChapters);
+  }
+
+  function deleteHistoryItem(seriesId) {
+    state.history = state.history.filter(h => h.seriesId !== seriesId);
+    saveJson(STORAGE_KEYS.HISTORY, state.history);
+    toast('Removed from History');
+    render();
+  }
+
+  function clearAllHistory() {
+    state.history = [];
+    saveJson(STORAGE_KEYS.HISTORY, []);
+    toast('History cleared');
+    render();
+  }
+
+  function effectiveReaderMode(series) {
+    if (state.prefs.readerMode !== 'auto') return state.prefs.readerMode;
+    if (series && (series.isWebtoon || series.mode === 'manhwa')) return 'vertical';
+    if (series && series.mode === 'comics') return 'ltr';
+    return 'rtl';
+  }
+
+  function syncNavState() {
+    const canBack = Boolean(state.reader || state.detail);
+    if (window.DownByIt && window.DownByIt.ui) {
+      window.DownByIt.ui.setDockVisible(!state.reader);
+    }
+    if (window.DownByIt && window.DownByIt.updateNavState) {
+      window.DownByIt.updateNavState(state.route, canBack);
+    }
+  }
+
+  /* ===================== OFFLINE CHAPTER DOWNLOADER ======================== */
+
+  async function downloadChapterOffline(chapter, series) {
+    if (!chapter || !series || state.offlineJobs[chapter.id]) return;
+    if (chapter.id.startsWith('gbread:')) {
+      toast('Use direct EPUB/PDF download below for E-Books');
+      return;
+    }
+    state.offlineJobs[chapter.id] = { progress: 4, done: 0, total: chapter.pagesCount || 1 };
+    render();
+
+    try {
+      const pageList = await window.MangaHubSources.fetchChapterPages(chapter, 'original');
+      if (!pageList.length) {
+        delete state.offlineJobs[chapter.id];
+        toast('No pages found to cache');
+        render();
+        return;
+      }
+
+      const blobs = new Array(pageList.length);
+      let done = 0;
+      let totalBytes = 0;
+      const concurrency = 4;
+      let cursor = 0;
+
+      async function worker() {
+        while (cursor < pageList.length) {
+          const i = cursor++;
+          const pg = pageList[i];
+          const url = proxyImg(pg.url, pg.referer);
+          const resp = await fetch(url);
+          if (!resp.ok) throw new Error('Page fetch error');
+          const b = await resp.blob();
+          blobs[i] = b;
+          totalBytes += b.size;
+          done++;
+          state.offlineJobs[chapter.id] = {
+            progress: Math.max(5, Math.round((done / pageList.length) * 100)),
+            done,
+            total: pageList.length
+          };
+          updateOfflineProgressEls(chapter.id);
+        }
+      }
+
+      await Promise.all(Array.from({ length: Math.min(concurrency, pageList.length) }, worker));
+
+      await OfflineDB.putChapter({
+        chapterId: chapter.id,
+        seriesId: series.id,
+        seriesTitle: series.title,
+        cover: series.cover,
+        source: series.source,
+        chapterLabel: chapter.label,
+        blobs,
+        bytes: totalBytes,
+        savedAt: Date.now(),
+        seriesSnapshot: { ...series }
+      });
+
+      delete state.offlineJobs[chapter.id];
+      await refreshOfflineIndex();
+      toast(`Saved offline (${formatMb(totalBytes)})`);
+      render();
+    } catch (_) {
+      delete state.offlineJobs[chapter.id];
+      toast('Offline save failed');
+      render();
+    }
+  }
+
+  function updateOfflineProgressEls(chId) {
+    const job = state.offlineJobs[chId];
+    if (!job) return;
+    const btn = document.querySelector(`[data-dl-ch="${CSS.escape(chId)}"]`);
+    if (btn) btn.textContent = `${job.progress}%`;
+  }
+
+  async function downloadNextUnreadChapters(count = 5) {
+    const d = state.detail;
+    if (!d || !d.chapters.length) return;
+    const sorted = [...d.chapters].sort((a, b) => (a.num || 0) - (b.num || 0));
+    const offlineIds = new Set(state.offlineSummary.map(s => s.chapterId));
+    const candidates = sorted.filter(c => !state.readChapters[c.id] && !offlineIds.has(c.id)).slice(0, count);
+    if (!candidates.length) {
+      toast('All chapters already read or offline');
+      return;
+    }
+    toast(`Caching ${candidates.length} chapter(s) in max quality…`);
+    for (const ch of candidates) {
+      await downloadChapterOffline(ch, d.item);
+    }
+  }
+
+  /* ===================== DATA LOADERS ====================================== */
+
+  async function loadDiscover(force = false) {
+    const mode = state.prefs.discoverMode;
+    const adultMode = state.prefs.adultMode;
+    const genreId = state.discoverGenre || 'all';
+    const cacheKey = `${mode}:${adultMode}:${genreId}`;
+    const hit = memCache[cacheKey];
+    if (!force && hit && (Date.now() - hit.ts) < CACHE_TTL_MS && hit.data) {
+      state.discoverFeed = hit.data;
+      state.discoverLoading = false;
+      render();
+      return;
+    }
+    state.discoverLoading = true;
+    render();
+    const feed = await window.MangaHubSources.fetchDiscoverFeed({ mode, adultMode, genreId });
+    memCache[cacheKey] = { ts: Date.now(), data: feed };
+    saveJson(STORAGE_KEYS.FEED_CACHE, Object.fromEntries(Object.entries(memCache).slice(-12)));
+    state.discoverFeed = feed;
+    state.discoverLoading = false;
+    render();
+  }
+
+  async function runSearch(overrideQuery) {
+    if (overrideQuery != null) state.searchQuery = String(overrideQuery);
+    const q = state.searchQuery.trim();
+    if (q) {
+      state.recentQueries = [q, ...state.recentQueries.filter(x => x.toLowerCase() !== q.toLowerCase())].slice(0, 12);
+      saveJson(STORAGE_KEYS.RECENT_Q, state.recentQueries);
+    }
+    state.searchLoading = true;
+    state.searchDone = false;
+    render();
+    try {
+      state.searchResults = await window.MangaHubSources.searchCatalog({
+        mode: state.searchMode,
+        query: q,
+        genreId: state.searchGenre,
+        adultMode: state.prefs.adultMode,
+        source: state.searchSource
+      });
+    } catch (_) {
+      state.searchResults = [];
+    }
+    state.searchLoading = false;
+    state.searchDone = true;
+    render();
+  }
+
+  async function openDetail(item, pushHistory = true) {
+    if (pushHistory && state.detail) state.detailStack.push(state.detail);
+    state.detail = {
+      item,
+      loading: true,
+      chapters: [],
+      downloads: [],
+      recs: [],
+      sortDesc: true,
+      chFilter: '',
+      error: null
+    };
+    syncNavState();
+    render();
+    window.scrollTo(0, 0);
+
+    try {
+      const [detailData, recs] = await Promise.all([
+        window.MangaHubSources.fetchTitleDetail(item),
+        window.MangaHubSources.fetchRecommendationsForItem(item)
+      ]);
+      if (!state.detail) return;
+      if (detailData) {
+        state.detail.item = { ...item, ...detailData.item };
+        state.detail.chapters = detailData.chapters || [];
+        state.detail.downloads = detailData.downloads || [];
+      }
+      state.detail.recs = (recs || []).filter(r => r.title !== item.title).slice(0, 12);
+      state.detail.loading = false;
+      render();
+    } catch (err) {
+      if (!state.detail) return;
+      state.detail.loading = false;
+      state.detail.error = 'Failed to load title chapters.';
+      render();
+    }
+  }
+
+  function closeDetail() {
+    if (state.detailStack.length) {
+      state.detail = state.detailStack.pop();
+    } else {
+      state.detail = null;
+    }
+    syncNavState();
+    render();
+  }
+
+  /* ===================== READER ENGINE ===================================== */
+
+  function clearObjectUrls() {
+    for (const u of state.objectUrls) {
+      try { URL.revokeObjectURL(u); } catch (_) {}
+    }
+    state.objectUrls = [];
+  }
+
+  async function openChapterReader(chapter, seriesItem, chaptersList, startPage = 0) {
+    clearObjectUrls();
+    const isEbook = chapter.id.startsWith('gbread:');
+    state.reader = {
+      series: seriesItem,
+      chapter,
+      chaptersList: chaptersList || [],
+      pageUrls: [],
+      pageIdx: startPage || 0,
+      hudVisible: true,
+      loading: true,
+      isEbook,
+      ebookHtml: '',
+      zoomed: false,
+      offlineLoaded: false,
+      error: null
+    };
+    syncNavState();
+    render();
+
+    try {
+      if (isEbook) {
+        const html = await window.MangaHubSources.fetchEbookContent(chapter.rawId);
+        if (!state.reader) return;
+        state.reader.ebookHtml = html;
+        state.reader.loading = false;
+        recordHistory(seriesItem, chapter, 0, 1);
+        render();
+        return;
+      }
+
+      // Check offline IndexedDB first for instant lossless load!
+      const cached = await OfflineDB.getChapter(chapter.id);
+      if (cached && Array.isArray(cached.blobs) && cached.blobs.length) {
+        const urls = cached.blobs.map(b => {
+          const u = URL.createObjectURL(b);
+          state.objectUrls.push(u);
+          return { url: u, referer: '' };
+        });
+        if (!state.reader) return;
+        state.reader.pageUrls = urls;
+        state.reader.offlineLoaded = true;
+        state.reader.loading = false;
+        recordHistory(seriesItem, chapter, state.reader.pageIdx, urls.length);
+        render();
+        restoreReaderScrollPosition();
+        return;
+      }
+
+      const pages = await window.MangaHubSources.fetchChapterPages(chapter, state.prefs.quality);
+      if (!state.reader) return;
+      if (!pages.length) {
+        state.reader.loading = false;
+        state.reader.error = 'No pages available on this source.';
+        render();
+        return;
+      }
+      state.reader.pageUrls = pages;
+      state.reader.loading = false;
+      recordHistory(seriesItem, chapter, state.reader.pageIdx, pages.length);
+      render();
+      restoreReaderScrollPosition();
+    } catch (_) {
+      if (!state.reader) return;
+      state.reader.loading = false;
+      state.reader.error = 'Unable to load chapter pages.';
+      render();
+    }
+  }
+
+  function restoreReaderScrollPosition() {
+    const r = state.reader;
+    if (!r || !r.pageIdx) return;
+    setTimeout(() => {
+      const target = document.getElementById(`mh-page-${r.pageIdx}`);
+      if (target) target.scrollIntoView({ behavior: 'auto', block: 'start' });
+    }, 140);
+  }
+
+  function closeReader() {
+    clearObjectUrls();
+    state.reader = null;
+    syncNavState();
+    render();
+  }
+
+  function jumpChapterOffset(delta) {
+    const r = state.reader;
+    if (!r || !r.chaptersList.length) return;
+    // chaptersList is normally newest-first, sort ascending by index or num to find previous/next
+    const asc = [...r.chaptersList].sort((a, b) => (a.num || 0) - (b.num || 0));
+    const idx = asc.findIndex(c => c.id === r.chapter.id);
+    if (idx < 0) return;
+    const nextIdx = idx + delta;
+    if (nextIdx < 0 || nextIdx >= asc.length) {
+      toast(delta > 0 ? 'Latest chapter reached' : 'First chapter reached');
+      return;
+    }
+    openChapterReader(asc[nextIdx], r.series, r.chaptersList, 0);
+  }
+
+  function flipPaged(delta) {
+    const r = state.reader;
+    if (!r || !r.pageUrls.length) return;
+    const next = r.pageIdx + delta;
+    if (next < 0) { jumpChapterOffset(-1); return; }
+    if (next >= r.pageUrls.length) { jumpChapterOffset(1); return; }
+    r.pageIdx = next;
+    r.zoomed = false;
+    recordHistory(r.series, r.chapter, r.pageIdx, r.pageUrls.length);
+    render();
+  }
+
+  /* ===================== NATIVE NAVIGATION HOOKS =========================== */
+
+  window.__downByItNavigateRoute = function (route) {
+    const clean = String(route || '#/discover');
+    if (state.reader) closeReader();
+    if (clean.startsWith('#/')) {
+      state.detail = null;
+      state.detailStack = [];
+      state.route = clean;
+      syncNavState();
+      if (clean === '#/library') refreshOfflineIndex().then(render);
+      else render();
+    }
+  };
+
+  window.__downByItStepBack = function () {
+    if (state.reader) { closeReader(); return true; }
+    if (state.detail) { closeDetail(); return true; }
+    return false;
+  };
+
+  window.__downByItReselectRoute = function () {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  /* ===================== UI RENDERERS ====================================== */
+
+  function renderPosterCard(item, subtitleOverride) {
+    const coverSrc = item.cover || '';
+    const adultTag = item.isAdult ? '<span class="poster-tag adult">18+</span>' : `<span class="poster-tag">${esc(item.kind || 'Manga')}</span>`;
+    return `
+      <div class="poster-card" data-open-item="${esc(item.id)}">
+        <div class="poster-frame">
+          ${coverSrc ? `<img src="${esc(coverSrc)}" referrerpolicy="no-referrer" loading="lazy" alt="${esc(item.title)}" onerror="this.style.opacity='0.2'"/>` : ''}
+          ${adultTag}
+          ${item.rating === 'erotica' || item.rating === 'pornographic' ? '' : ''}
+        </div>
+        <div class="poster-title">${esc(item.title)}</div>
+        <div class="poster-sub">${esc(subtitleOverride || item.source || item.author || '')}</div>
+      </div>
+    `;
+  }
+
+  function getGenresForMode(mode) {
+    if (mode === 'comics') return window.MangaHubSources.COMIC_GENRES;
+    if (mode === 'ebooks') return window.MangaHubSources.EBOOK_GENRES;
+    return window.MangaHubSources.MANGADEX_GENRES;
+  }
+
+  function renderAdultPillLabel() {
+    if (state.prefs.adultMode === 'all') return '18+ On';
+    if (state.prefs.adultMode === 'adult') return 'Adult Only';
+    return 'Safe';
+  }
+
+  function renderDiscoverView() {
+    const mode = state.prefs.discoverMode;
+    const genres = getGenresForMode(mode);
+    const recentHist = state.history.filter(h => (mode === 'ebooks' ? h.series?.mode === 'ebooks' : h.series?.mode !== 'ebooks')).slice(0, 10);
+
+    let bodyHtml = '';
+    if (state.discoverLoading && !state.discoverFeed) {
+      bodyHtml = '<div class="status-box"><div class="spinner"></div><div>Loading worldwide catalog…</div></div>';
+    } else if (state.discoverFeed) {
+      const { spotlight, rails } = state.discoverFeed;
+
+      if (recentHist.length) {
+        bodyHtml += `
+          <div class="section-head">
+            <h2 class="section-title">Continue Reading</h2>
+            <span class="section-sub">${recentHist.length} active</span>
+          </div>
+          <div class="rail">
+            ${recentHist.map(h => `
+              <div class="poster-card" data-resume-series="${esc(h.seriesId)}">
+                <div class="poster-frame">
+                  <img src="${esc(h.series.cover || '')}" referrerpolicy="no-referrer" loading="lazy" alt="${esc(h.series.title)}"/>
+                  <span class="poster-tag">${esc(h.chapterLabel.slice(0, 14))}</span>
+                </div>
+                <div class="poster-title">${esc(h.series.title)}</div>
+                <div class="poster-sub">Page ${Number(h.pageIdx || 0) + 1}${h.totalPages > 1 ? `/${h.totalPages}` : ''}</div>
+              </div>
+            `).join('')}
+          </div>
+        `;
+      }
+
+      if (spotlight) {
+        bodyHtml += `
+          <div class="hero-card" data-open-item="${esc(spotlight.id)}">
+            <img class="hero-cover" src="${esc(spotlight.cover || '')}" referrerpolicy="no-referrer" alt="${esc(spotlight.title)}"/>
+            <div class="hero-meta">
+              <div class="badge-row">
+                <span class="pill-badge">${esc(spotlight.kind || 'Featured')}</span>
+                <span class="pill-badge neutral">${esc(spotlight.source)}</span>
+                ${spotlight.isAdult ? '<span class="pill-badge rose">18+</span>' : ''}
+              </div>
+              <h2 class="hero-title">${esc(spotlight.title)}</h2>
+              <p class="hero-desc">${esc(spotlight.synopsis || spotlight.author || 'Tap to view chapters and highest quality offline options.')}</p>
+            </div>
+          </div>
+        `;
+      }
+
+      for (const rail of rails) {
+        bodyHtml += `
+          <div class="section-head">
+            <h2 class="section-title">${esc(rail.title)}</h2>
+            <span class="section-sub">${esc(rail.sub || '')}</span>
+          </div>
+          <div class="rail">
+            ${rail.items.map(it => renderPosterCard(it)).join('')}
+          </div>
+        `;
+      }
+    }
+
+    return `
+      <div class="page">
+        <header class="top-header">
+          <div class="header-row">
+            <h1 class="brand-title">${mode === 'ebooks' ? 'E-Books' : (mode === 'comics' ? 'Comics' : (mode === 'manhwa' ? 'Manhwa' : 'Manga'))}</h1>
+            <button class="chip ${state.prefs.adultMode !== 'safe' ? 'adult-active' : ''}" id="mh-cycle-adult" title="Cycle Content Rating">
+              ${esc(renderAdultPillLabel())}
+            </button>
+          </div>
+          <div class="seg-bar">
+            <button class="seg-btn ${mode === 'manga' ? 'active' : ''}" data-discover-mode="manga">Manga</button>
+            <button class="seg-btn ${mode === 'manhwa' ? 'active' : ''}" data-discover-mode="manhwa">Manhwa</button>
+            <button class="seg-btn ${mode === 'comics' ? 'active' : ''}" data-discover-mode="comics">Comics</button>
+            <button class="seg-btn ${mode === 'ebooks' ? 'active' : ''}" data-discover-mode="ebooks">E-Books</button>
+          </div>
+        </header>
+        <div class="chip-row">
+          ${genres.map(g => `
+            <button class="chip ${state.discoverGenre === g.id ? 'active' : ''}" data-discover-genre="${esc(g.id)}">${esc(g.name)}</button>
+          `).join('')}
+        </div>
+        ${bodyHtml}
+      </div>
+    `;
+  }
+
+  function renderSearchView() {
+    const genres = getGenresForMode(state.searchMode === 'all' ? 'manga' : state.searchMode);
+    let resultsHtml = '';
+
+    if (state.searchLoading) {
+      resultsHtml = '<div class="status-box"><div class="spinner"></div><div>Searching MangaDex, WeebCentral, Archive &amp; Books…</div></div>';
+    } else if (state.searchDone && !state.searchResults.length) {
+      resultsHtml = '<div class="status-box"><strong>No matching titles found.</strong><div style="margin-top:6px;font-size:13px">Try another title, author, or switch source / 18+ filter.</div></div>';
+    } else if (state.searchResults.length) {
+      resultsHtml = `
+        <div class="section-head">
+          <h2 class="section-title">Results</h2>
+          <span class="section-sub">${state.searchResults.length} found</span>
+        </div>
+        <div class="poster-grid">
+          ${state.searchResults.map(it => renderPosterCard(it)).join('')}
+        </div>
+      `;
+    } else {
+      const recents = state.recentQueries.length ? `
+        <div class="section-head">
+          <h2 class="section-title">Recent Searches</h2>
+          <button class="btn-danger" id="mh-clear-recents">Clear</button>
+        </div>
+        <div class="chip-row" style="flex-wrap:wrap">
+          ${state.recentQueries.map(q => `<button class="chip" data-quick-search="${esc(q)}">${esc(q)}</button>`).join('')}
+        </div>
+      ` : '';
+      const suggestions = ['Solo Leveling', 'One Piece', 'Berserk', 'Invincible', 'Omniscient Reader', 'Batman', 'Chainsaw Man', 'Vagabond'];
+      resultsHtml = `
+        ${recents}
+        <div class="section-head"><h2 class="section-title">Popular Worldwide</h2></div>
+        <div class="chip-row" style="flex-wrap:wrap">
+          ${suggestions.map(s => `<button class="chip" data-quick-search="${esc(s)}">${esc(s)}</button>`).join('')}
+        </div>
+      `;
+    }
+
+    return `
+      <div class="page">
+        <header class="top-header">
+          <div class="header-row">
+            <h1 class="brand-title">Search</h1>
+            <button class="chip ${state.prefs.adultMode !== 'safe' ? 'adult-active' : ''}" id="mh-cycle-adult">${esc(renderAdultPillLabel())}</button>
+          </div>
+          <div class="search-box-wrap">
+            <div class="search-input-shell">
+              <input class="search-input" id="mh-search-input" type="search" value="${esc(state.searchQuery)}" placeholder="Manga, Manhwa, Comics or Books…" />
+              ${state.searchQuery || state.searchResults.length ? '<button class="mini-action" id="mh-clear-search">✕</button>' : ''}
+            </div>
+            <button class="btn-primary" id="mh-search-go">Go</button>
+          </div>
+          <div class="seg-bar" style="grid-template-columns: repeat(5, 1fr)">
+            <button class="seg-btn ${state.searchMode === 'all' ? 'active' : ''}" data-search-mode="all">All</button>
+            <button class="seg-btn ${state.searchMode === 'manga' ? 'active' : ''}" data-search-mode="manga">Manga</button>
+            <button class="seg-btn ${state.searchMode === 'manhwa' ? 'active' : ''}" data-search-mode="manhwa">Manhwa</button>
+            <button class="seg-btn ${state.searchMode === 'comics' ? 'active' : ''}" data-search-mode="comics">Comics</button>
+            <button class="seg-btn ${state.searchMode === 'ebooks' ? 'active' : ''}" data-search-mode="ebooks">Books</button>
+          </div>
+        </header>
+        <div class="chip-row">
+          ${['all', 'mangadex', 'weebcentral', 'archive'].map(src => {
+            const label = src === 'all' ? 'All Sources' : (src === 'mangadex' ? 'MangaDex' : (src === 'weebcentral' ? 'WeebCentral' : 'Archive Comics'));
+            return `<button class="chip ${state.searchSource === src ? 'active' : ''}" data-search-src="${src}">${label}</button>`;
+          }).join('')}
+          ${genres.slice(1, 10).map(g => `<button class="chip ${state.searchGenre === g.id ? 'active' : ''}" data-search-genre="${esc(g.id)}">${esc(g.name)}</button>`).join('')}
+        </div>
+        ${resultsHtml}
+      </div>
+    `;
+  }
+
+  function renderLibraryView() {
+    const sub = state.librarySubTab;
+    let body = '';
+
+    if (sub === 'favorites') {
+      body = state.favorites.length
+        ? `<div class="poster-grid">${state.favorites.map(f => renderPosterCard(f, f.author)).join('')}</div>`
+        : '<div class="status-box"><strong>Your Library is empty</strong><div style="margin-top:6px;font-size:13px">Open any Manga, Manhwa, Comic, or E-Book and tap + Library.</div></div>';
+    } else if (sub === 'offline') {
+      const totalBytes = state.offlineSummary.reduce((a, b) => a + (b.bytes || 0), 0);
+      if (!state.offlineSummary.length) {
+        body = '<div class="status-box"><strong>No Offline Chapters Yet</strong><div style="margin-top:6px;font-size:13px">Tap Save on any chapter for lossless offline reading without Wi-Fi. For .CBZ/.EPUB/.PDF files, check the Files tab.</div></div>';
+      } else {
+        body = `
+          <div class="section-head">
+            <h2 class="section-title">Offline Cache</h2>
+            <span class="section-sub">${state.offlineSummary.length} ch · ${formatMb(totalBytes)}</span>
+          </div>
+          ${state.offlineSummary.map(off => `
+            <div class="history-card">
+              <img class="history-thumb" src="${esc(off.cover || '')}" referrerpolicy="no-referrer" data-open-offline-ch="${esc(off.chapterId)}"/>
+              <div class="history-meta" data-open-offline-ch="${esc(off.chapterId)}">
+                <div class="chapter-name">${esc(off.seriesTitle)}</div>
+                <div class="chapter-meta">${esc(off.chapterLabel)} · ${off.pageCount} pages · ${formatMb(off.bytes)}</div>
+              </div>
+              <button class="btn-danger" data-del-offline-ch="${esc(off.chapterId)}">Delete</button>
+            </div>
+          `).join('')}
+        `;
+      }
+    } else {
+      if (!state.history.length) {
+        body = '<div class="status-box"><strong>No Reading History</strong><div style="margin-top:6px;font-size:13px">Chapters and books you open appear here so you can resume anytime.</div></div>';
+      } else {
+        body = `
+          <div class="section-head">
+            <h2 class="section-title">Reading History</h2>
+            <button class="btn-danger" id="mh-clear-history">Clear All</button>
+          </div>
+          ${state.history.map(h => `
+            <div class="history-card">
+              <img class="history-thumb" src="${esc(h.series.cover || '')}" referrerpolicy="no-referrer" data-resume-series="${esc(h.seriesId)}"/>
+              <div class="history-meta" data-resume-series="${esc(h.seriesId)}">
+                <div class="chapter-name">${esc(h.series.title)}</div>
+                <div class="chapter-meta">${esc(h.chapterLabel)} · Page ${Number(h.pageIdx || 0) + 1}${h.totalPages > 1 ? `/${h.totalPages}` : ''}</div>
+              </div>
+              <button class="btn-danger" data-del-history="${esc(h.seriesId)}" title="Delete">✕</button>
+            </div>
+          `).join('')}
+        `;
+      }
+    }
+
+    return `
+      <div class="page">
+        <header class="top-header">
+          <div class="header-row">
+            <h1 class="brand-title">Library</h1>
+          </div>
+          <div class="seg-bar three-col">
+            <button class="seg-btn ${sub === 'favorites' ? 'active' : ''}" data-lib-sub="favorites">My List (${state.favorites.length})</button>
+            <button class="seg-btn ${sub === 'offline' ? 'active' : ''}" data-lib-sub="offline">Offline (${state.offlineSummary.length})</button>
+            <button class="seg-btn ${sub === 'history' ? 'active' : ''}" data-lib-sub="history">History (${state.history.length})</button>
+          </div>
+        </header>
+        ${body}
+      </div>
+    `;
+  }
+
+  function renderDetailChapterListOnly() {
+    const d = state.detail;
+    const listEl = document.getElementById('mh-detail-ch-list');
+    if (!d || !listEl) return;
+    const offlineSet = new Set(state.offlineSummary.map(s => s.chapterId));
+    const sortedChapters = [...(d.chapters || [])];
+    if (!d.sortDesc) sortedChapters.reverse();
+    const filteredChapters = d.chFilter.trim()
+      ? sortedChapters.filter(c => c.label.toLowerCase().includes(d.chFilter.trim().toLowerCase()))
+      : sortedChapters;
+    listEl.innerHTML = filteredChapters.length ? filteredChapters.map(ch => {
+      const isRead = !!state.readChapters[ch.id];
+      const isOffline = offlineSet.has(ch.id);
+      const job = state.offlineJobs[ch.id];
+      const chBtn = ch.id.startsWith('gbread:') ? '' : (
+        isOffline
+          ? `<button class="mini-action done" data-del-offline-ch="${esc(ch.id)}">✓ Offline</button>`
+          : `<button class="mini-action" data-dl-ch="${esc(ch.id)}">${job ? `${job.progress}%` : 'Save'}</button>`
+      );
+      return `
+        <div class="chapter-row ${isRead ? 'read' : ''}">
+          <div class="chapter-info" data-read-ch="${esc(ch.id)}">
+            <div class="chapter-name">${esc(ch.label)}</div>
+            <div class="chapter-meta">${esc(ch.lang)} · ${esc(ch.group)}${ch.date ? ` · ${esc(ch.date)}` : ''}</div>
+          </div>
+          ${chBtn}
+        </div>
+      `;
+    }).join('') : '<div class="status-box">No matching chapters found.</div>';
+  }
+
+  function renderDetailView() {
+    const d = state.detail;
+    const item = d.item;
+    const fav = isFav(item.id);
+    const histEntry = state.history.find(h => h.seriesId === item.id);
+    const offlineSet = new Set(state.offlineSummary.map(s => s.chapterId));
+
+    const sortedChapters = [...(d.chapters || [])];
+    if (!d.sortDesc) sortedChapters.reverse();
+    const filteredChapters = d.chFilter.trim()
+      ? sortedChapters.filter(c => c.label.toLowerCase().includes(d.chFilter.trim().toLowerCase()))
+      : sortedChapters;
+
+    const primaryLabel = histEntry ? `Resume ${histEntry.chapterLabel.slice(0, 16)}` : (d.chapters.length ? 'Start Reading' : 'Loading…');
+
+    return `
+      <div class="page">
+        <section class="detail-hero">
+          ${item.cover ? `<div class="detail-backdrop" style="background-image:url('${esc(item.cover)}')"></div>` : ''}
+          <div class="detail-top-bar">
+            <button class="icon-circle-btn" id="mh-detail-back" aria-label="Back">←</button>
+            <div class="badge-row">
+              <span class="pill-badge">${esc(item.kind || 'Manga')}</span>
+              <span class="pill-badge neutral">${esc(item.source)}</span>
+              ${item.isAdult ? '<span class="pill-badge rose">18+</span>' : ''}
+            </div>
+          </div>
+          <div class="detail-main">
+            <img class="detail-cover" src="${esc(item.cover || '')}" referrerpolicy="no-referrer" alt="${esc(item.title)}"/>
+            <div class="detail-info">
+              <h1 class="detail-title">${esc(item.title)}</h1>
+              <div class="detail-author">${esc(item.author || '')}${item.year ? ` · ${esc(item.year)}` : ''}</div>
+              <div class="badge-row">
+                ${item.status ? `<span class="pill-badge green">${esc(item.status)}</span>` : ''}
+                ${(item.genres || []).slice(0, 4).map(g => `<span class="pill-badge neutral">${esc(g)}</span>`).join('')}
+              </div>
+            </div>
+          </div>
+          <div class="detail-actions">
+            <button class="btn-primary" id="mh-primary-read" ${!d.chapters.length ? 'disabled' : ''}>${esc(primaryLabel)}</button>
+            <button class="btn-secondary" id="mh-toggle-fav">${fav ? '✓ Saved' : '+ Library'}</button>
+            <button class="btn-secondary" id="mh-find-alt" title="Search All Sources">Mirrors</button>
+          </div>
+          ${item.synopsis ? `<p class="detail-synopsis">${esc(item.synopsis.slice(0, 320))}${item.synopsis.length > 320 ? '…' : ''}</p>` : ''}
+        </section>
+
+        ${d.downloads && d.downloads.length ? `
+          <div class="section-head">
+            <h2 class="section-title">Direct File Downloads</h2>
+            <span class="section-sub">High-Speed DownByIt</span>
+          </div>
+          <div class="chapter-list">
+            ${d.downloads.slice(0, 6).map((dl, idx) => `
+              <div class="chapter-row">
+                <div class="chapter-info">
+                  <div class="chapter-name">${esc(dl.label)}</div>
+                  <div class="chapter-meta">${esc(dl.ext)}${dl.size ? ` · ${esc(dl.size)}` : ''}</div>
+                </div>
+                <button class="btn-primary" style="padding:7px 12px;font-size:12px" data-native-dl="${idx}">Download</button>
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+
+        ${d.recs && d.recs.length ? `
+          <div class="section-head">
+            <h2 class="section-title">Recommendations</h2>
+            <span class="section-sub">Similar Titles</span>
+          </div>
+          <div class="rail">
+            ${d.recs.map(r => renderPosterCard(r)).join('')}
+          </div>
+        ` : ''}
+
+        <div class="chapter-toolbar">
+          <div>
+            <strong style="font-size:17px">Chapters (${d.chapters.length})</strong>
+            <div style="font-size:11.5px;color:var(--label3)">Quality: ${state.prefs.quality === 'original' ? 'Original Max Resolution' : 'Data Saver'}</div>
+          </div>
+          <div style="display:flex;gap:6px">
+            ${d.chapters.length && !d.chapters[0].id.startsWith('gbread:') ? '<button class="mini-action" id="mh-dl-next5">Save 5 Offline</button>' : ''}
+            <button class="mini-action" id="mh-sort-chapters">${d.sortDesc ? 'Newest ↓' : 'Oldest ↑'}</button>
+          </div>
+        </div>
+
+        ${d.chapters.length > 10 ? `
+          <div style="padding:0 16px 10px">
+            <div class="search-input-shell" style="height:36px">
+              <input class="search-input" id="mh-ch-filter" type="search" value="${esc(d.chFilter)}" placeholder="Jump to chapter number…" style="font-size:13.5px" />
+            </div>
+          </div>
+        ` : ''}
+
+        ${d.loading ? '<div class="status-box"><div class="spinner"></div><div>Loading chapters &amp; recommendations…</div></div>' : `
+          <div class="chapter-list" id="mh-detail-ch-list">
+            ${filteredChapters.length ? filteredChapters.map(ch => {
+              const isRead = !!state.readChapters[ch.id];
+              const isOffline = offlineSet.has(ch.id);
+              const job = state.offlineJobs[ch.id];
+              const chBtn = ch.id.startsWith('gbread:') ? '' : (
+                isOffline
+                  ? `<button class="mini-action done" data-del-offline-ch="${esc(ch.id)}">✓ Offline</button>`
+                  : `<button class="mini-action" data-dl-ch="${esc(ch.id)}">${job ? `${job.progress}%` : 'Save'}</button>`
+              );
+              return `
+                <div class="chapter-row ${isRead ? 'read' : ''}">
+                  <div class="chapter-info" data-read-ch="${esc(ch.id)}">
+                    <div class="chapter-name">${esc(ch.label)}</div>
+                    <div class="chapter-meta">${esc(ch.lang)} · ${esc(ch.group)}${ch.date ? ` · ${esc(ch.date)}` : ''}</div>
+                  </div>
+                  ${chBtn}
+                </div>
+              `;
+            }).join('') : '<div class="status-box">No readable chapters on this mirror yet. Tap <strong>Mirrors</strong> above to search alternate sources.</div>'}
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function renderReaderView() {
+    const r = state.reader;
+    const mode = effectiveReaderMode(r.series);
+    const hudCls = r.hudVisible ? '' : 'hud-hidden';
+    const bgCls = state.prefs.readerBg === 'paper' ? 'bg-paper' : (state.prefs.readerBg === 'dark' ? 'bg-dark' : '');
+
+    let stageHtml = '';
+    if (r.loading) {
+      stageHtml = '<div style="margin:auto;text-align:center"><div class="spinner"></div><div>Loading max quality pages…</div></div>';
+    } else if (r.error) {
+      stageHtml = `<div style="margin:auto;text-align:center;padding:24px"><div style="margin-bottom:12px">${esc(r.error)}</div><button class="btn-primary" id="mh-reader-close">Go Back</button></div>`;
+    } else if (r.isEbook) {
+      const styleStr = `font-size:${state.prefs.ebookFontPx}px;font-family:${state.prefs.ebookSerif ? 'Georgia, serif' : '-apple-system, sans-serif'}`;
+      stageHtml = `<div class="ebook-reader-body" id="mh-reader-tap-zone" style="${styleStr}">${r.ebookHtml}</div>`;
+    } else if (mode === 'vertical') {
+      const fitCls = state.prefs.fitMode === 'screen' ? 'fit-screen' : '';
+      stageHtml = `
+        <div class="reader-vertical ${fitCls}" id="mh-reader-scroll">
+          ${r.pageUrls.map((pg, idx) => `
+            <img id="mh-page-${idx}" src="${esc(pg.url)}" referrerpolicy="no-referrer" loading="lazy"
+                 data-page-idx="${idx}"
+                 onerror="if(!this.dataset.proxied){this.dataset.proxied='1';this.src='${esc(proxyImg(pg.url, pg.referer))}'}" />
+          `).join('')}
+          <div style="padding:28px 16px 110px;display:flex;gap:10px;justify-content:center;width:100%">
+            <button class="btn-secondary" id="mh-ch-prev">← Prev Chapter</button>
+            <button class="btn-primary" id="mh-ch-next">Next Chapter →</button>
+          </div>
+        </div>
+      `;
+    } else {
+      const pg = r.pageUrls[r.pageIdx] || r.pageUrls[0];
+      stageHtml = `
+        <div class="reader-paged" id="mh-paged-zone">
+          <img class="${r.zoomed ? 'zoomed' : ''}" src="${esc(pg.url)}" referrerpolicy="no-referrer"
+               onerror="if(!this.dataset.proxied){this.dataset.proxied='1';this.src='${esc(proxyImg(pg.url, pg.referer))}'}" />
+        </div>
+      `;
+    }
+
+    const total = r.pageUrls.length || 1;
+    const footerControls = r.isEbook ? `
+      <div class="reader-controls-row">
+        <button class="reader-pill" id="mh-eb-smaller">A-</button>
+        <button class="reader-pill" id="mh-eb-larger">A+</button>
+        <button class="reader-pill" id="mh-eb-font">${state.prefs.ebookSerif ? 'Serif' : 'Sans'}</button>
+        <button class="reader-pill" id="mh-cycle-bg">BG: ${esc(state.prefs.readerBg)}</button>
+      </div>
+    ` : `
+      <div style="display:flex;align-items:center;gap:10px">
+        <span style="font-size:12px;min-width:56px">${r.pageIdx + 1} / ${total}</span>
+        <input type="range" id="mh-page-scrubber" min="0" max="${Math.max(0, total - 1)}" value="${r.pageIdx}" style="flex:1;accent-color:#0A84FF" />
+      </div>
+      <div class="reader-controls-row">
+        <button class="reader-pill ${mode === 'vertical' ? 'active' : ''}" data-rmode="vertical">Vertical</button>
+        <button class="reader-pill ${mode === 'rtl' ? 'active' : ''}" data-rmode="rtl">Manga R→L</button>
+        <button class="reader-pill ${mode === 'ltr' ? 'active' : ''}" data-rmode="ltr">Comic L→R</button>
+        <button class="reader-pill" id="mh-cycle-fit">${state.prefs.fitMode === 'width' ? 'Fit Width' : 'Fit Screen'}</button>
+        <button class="reader-pill" id="mh-toggle-quality">${state.prefs.quality === 'original' ? 'Max HQ' : 'Saver'}</button>
+        <button class="reader-pill" id="mh-cycle-bg">${esc(state.prefs.readerBg)}</button>
+      </div>
+      <div class="reader-controls-row">
+        <button class="reader-pill" id="mh-ch-prev">← Prev Ch.</button>
+        <button class="reader-pill" id="mh-save-page">Save Page</button>
+        <button class="reader-pill" id="mh-ch-next">Next Ch. →</button>
+      </div>
+    `;
+
+    return `
+      <div class="reader-shell ${bgCls}">
+        <div class="reader-hud-top ${hudCls}">
+          <button class="icon-circle-btn" id="mh-reader-close" style="background:rgba(255,255,255,0.14);color:#fff;border:none">✕</button>
+          <div style="flex:1;min-width:0">
+            <div style="font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(r.series.title)}</div>
+            <div style="font-size:11.5px;opacity:0.75;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(r.chapter.label)}${r.offlineLoaded ? ' · Offline' : ''}</div>
+          </div>
+          ${!r.isEbook && !r.offlineLoaded ? `<button class="reader-pill" data-dl-ch="${esc(r.chapter.id)}">${state.offlineJobs[r.chapter.id] ? `${state.offlineJobs[r.chapter.id].progress}%` : 'Save Offline'}</button>` : ''}
+        </div>
+        ${stageHtml}
+        <div class="reader-hud-bottom ${hudCls}">
+          ${footerControls}
+        </div>
+      </div>
+    `;
+  }
+
+  /* ===================== ROOT RENDER & EVENTS ============================== */
+
+  let scrollObserver = null;
+
+  function attachReaderScrollTracker() {
+    if (scrollObserver) { scrollObserver.disconnect(); scrollObserver = null; }
+    const r = state.reader;
+    if (!r || r.isEbook || effectiveReaderMode(r.series) !== 'vertical') return;
+    const container = document.getElementById('mh-reader-scroll');
+    if (!container) return;
+
+    scrollObserver = new IntersectionObserver((entries) => {
+      for (const ent of entries) {
+        if (ent.isIntersecting) {
+          const idx = Number(ent.target.dataset.pageIdx || 0);
+          if (idx !== r.pageIdx) {
+            r.pageIdx = idx;
+            const scrub = document.getElementById('mh-page-scrubber');
+            if (scrub) scrub.value = String(idx);
+            const labelEl = scrub?.previousElementSibling;
+            if (labelEl) labelEl.textContent = `${idx + 1} / ${r.pageUrls.length}`;
+            recordHistory(r.series, r.chapter, idx, r.pageUrls.length);
+          }
+        }
+      }
+    }, { root: container, threshold: 0.35 });
+
+    container.querySelectorAll('img[data-page-idx]').forEach(img => scrollObserver.observe(img));
+  }
+
+  function render() {
+    const app = document.getElementById('app');
+    if (!app) return;
+
+    if (state.reader) {
+      app.innerHTML = renderReaderView();
+      attachReaderScrollTracker();
+      return;
+    }
+    if (state.detail) {
+      app.innerHTML = renderDetailView();
+      return;
+    }
+    if (state.route === '#/search') app.innerHTML = renderSearchView();
+    else if (state.route === '#/library') app.innerHTML = renderLibraryView();
+    else app.innerHTML = renderDiscoverView();
+  }
+
+  let lastTapAt = 0;
+
+  document.addEventListener('click', async (e) => {
+    const t = e.target;
+
+    // Paged Reader click zones (Left/Center/Right) & Vertical HUD tap toggle
+    if (state.reader && !t.closest('.reader-hud-top, .reader-hud-bottom, button, input')) {
+      const mode = effectiveReaderMode(state.reader.series);
+      if (state.reader.isEbook || mode === 'vertical') {
+        state.reader.hudVisible = !state.reader.hudVisible;
+        render();
+        return;
+      }
+      const now = Date.now();
+      if (now - lastTapAt < 260) {
+        state.reader.zoomed = !state.reader.zoomed;
+        lastTapAt = 0;
+        render();
+        return;
+      }
+      lastTapAt = now;
+      const xRatio = e.clientX / Math.max(1, window.innerWidth);
+      if (xRatio < 0.28) {
+        flipPaged(mode === 'rtl' ? 1 : -1);
+      } else if (xRatio > 0.72) {
+        flipPaged(mode === 'rtl' ? -1 : 1);
+      } else {
+        state.reader.hudVisible = !state.reader.hudVisible;
+        render();
+      }
+      return;
+    }
+
+    const el = t.closest('[data-discover-mode], [data-discover-genre], [data-open-item], [data-resume-series], [data-search-mode], [data-search-src], [data-search-genre], [data-quick-search], [data-lib-sub], [data-del-history], [data-del-offline-ch], [data-open-offline-ch], [data-read-ch], [data-dl-ch], [data-native-dl], [data-rmode], button');
+    if (!el) return;
+
+    if (el.id === 'mh-cycle-adult') {
+      const seq = ['safe', 'all', 'adult'];
+      state.prefs.adultMode = seq[(seq.indexOf(state.prefs.adultMode) + 1) % seq.length];
+      saveJson(STORAGE_KEYS.PREFS, state.prefs);
+      if (state.route === '#/discover') loadDiscover(true);
+      else if (state.route === '#/search' && state.searchDone) runSearch();
+      else render();
+      return;
+    }
+
+    if (el.dataset.discoverMode) {
+      state.prefs.discoverMode = el.dataset.discoverMode;
+      state.discoverGenre = 'all';
+      state.discoverFeed = null;
+      saveJson(STORAGE_KEYS.PREFS, state.prefs);
+      loadDiscover();
+      return;
+    }
+
+    if (el.dataset.discoverGenre) {
+      state.discoverGenre = el.dataset.discoverGenre;
+      state.discoverFeed = null;
+      loadDiscover();
+      return;
+    }
+
+    if (el.dataset.openItem) {
+      const all = [
+        ...(state.discoverFeed?.spotlight ? [state.discoverFeed.spotlight] : []),
+        ...(state.discoverFeed?.rails || []).flatMap(r => r.items),
+        ...state.searchResults,
+        ...state.favorites,
+        ...(state.detail?.recs || [])
+      ];
+      const found = all.find(x => x.id === el.dataset.openItem);
+      if (found) openDetail(found);
+      return;
+    }
+
+    if (el.dataset.resumeSeries) {
+      const h = state.history.find(x => x.seriesId === el.dataset.resumeSeries);
+      if (!h) return;
+      await openDetail(h.series);
+      const targetCh = state.detail?.chapters?.find(c => c.id === h.chapterId);
+      if (targetCh) openChapterReader(targetCh, state.detail.item, state.detail.chapters, h.pageIdx || 0);
+      return;
+    }
+
+    if (el.id === 'mh-search-go') {
+      const inp = document.getElementById('mh-search-input');
+      runSearch(inp ? inp.value : state.searchQuery);
+      return;
+    }
+    if (el.id === 'mh-clear-search') {
+      state.searchQuery = '';
+      state.searchResults = [];
+      state.searchDone = false;
+      render();
+      return;
+    }
+    if (el.id === 'mh-clear-recents') {
+      state.recentQueries = [];
+      saveJson(STORAGE_KEYS.RECENT_Q, []);
+      render();
+      return;
+    }
+    if (el.dataset.quickSearch) { runSearch(el.dataset.quickSearch); return; }
+    if (el.dataset.searchMode) {
+      state.searchMode = el.dataset.searchMode;
+      state.searchGenre = 'all';
+      runSearch();
+      return;
+    }
+    if (el.dataset.searchSrc) { state.searchSource = el.dataset.searchSrc; runSearch(); return; }
+    if (el.dataset.searchGenre) {
+      state.searchGenre = state.searchGenre === el.dataset.searchGenre ? 'all' : el.dataset.searchGenre;
+      runSearch();
+      return;
+    }
+
+    if (el.dataset.libSub) {
+      state.librarySubTab = el.dataset.libSub;
+      if (state.librarySubTab === 'offline') await refreshOfflineIndex();
+      render();
+      return;
+    }
+    if (el.dataset.delHistory) { deleteHistoryItem(el.dataset.delHistory); return; }
+    if (el.id === 'mh-clear-history') { clearAllHistory(); return; }
+    if (el.dataset.delOfflineCh) {
+      await OfflineDB.deleteChapter(el.dataset.delOfflineCh);
+      await refreshOfflineIndex();
+      toast('Deleted offline chapter');
+      render();
+      return;
+    }
+    if (el.dataset.openOfflineCh) {
+      const rec = await OfflineDB.getChapter(el.dataset.openOfflineCh);
+      if (rec) {
+        openChapterReader(
+          { id: rec.chapterId, label: rec.chapterLabel, source: rec.source },
+          rec.seriesSnapshot || { id: rec.seriesId, title: rec.seriesTitle, cover: rec.cover, source: rec.source },
+          [],
+          0
+        );
+      }
+      return;
+    }
+
+    // Detail actions
+    if (el.id === 'mh-detail-back') { closeDetail(); return; }
+    if (el.id === 'mh-toggle-fav' && state.detail) { toggleFav(state.detail.item); return; }
+    if (el.id === 'mh-sort-chapters' && state.detail) { state.detail.sortDesc = !state.detail.sortDesc; render(); return; }
+    if (el.id === 'mh-dl-next5') { downloadNextUnreadChapters(5); return; }
+    if (el.id === 'mh-find-alt' && state.detail) {
+      const title = state.detail.item.title;
+      state.detail = null;
+      state.detailStack = [];
+      state.route = '#/search';
+      state.searchSource = 'all';
+      syncNavState();
+      runSearch(title);
+      return;
+    }
+    if (el.id === 'mh-primary-read' && state.detail?.chapters?.length) {
+      const hist = state.history.find(h => h.seriesId === state.detail.item.id);
+      const asc = [...state.detail.chapters].sort((a, b) => (a.num || 0) - (b.num || 0));
+      const ch = (hist && state.detail.chapters.find(c => c.id === hist.chapterId)) || asc[0];
+      openChapterReader(ch, state.detail.item, state.detail.chapters, hist && ch.id === hist.chapterId ? hist.pageIdx : 0);
+      return;
+    }
+    if (el.dataset.readCh && state.detail) {
+      const ch = state.detail.chapters.find(c => c.id === el.dataset.readCh);
+      if (ch) openChapterReader(ch, state.detail.item, state.detail.chapters, 0);
+      return;
+    }
+    if (el.dataset.dlCh) {
+      const ch = state.detail?.chapters?.find(c => c.id === el.dataset.dlCh) || (state.reader?.chapter?.id === el.dataset.dlCh ? state.reader.chapter : null);
+      const ser = state.detail?.item || state.reader?.series;
+      if (ch && ser) downloadChapterOffline(ch, ser);
+      return;
+    }
+    if (el.dataset.nativeDl != null && state.detail) {
+      const dl = state.detail.downloads[Number(el.dataset.nativeDl)];
+      if (dl && window.DownByIt && window.DownByIt.download) {
+        window.DownByIt.download(dl.url, dl.label, state.detail.item.cover || '', {});
+      }
+      return;
+    }
+
+    // Reader controls
+    if (el.id === 'mh-reader-close') { closeReader(); return; }
+    if (el.id === 'mh-ch-prev') { jumpChapterOffset(-1); return; }
+    if (el.id === 'mh-ch-next') { jumpChapterOffset(1); return; }
+    if (el.dataset.rmode && state.reader) {
+      state.prefs.readerMode = el.dataset.rmode;
+      saveJson(STORAGE_KEYS.PREFS, state.prefs);
+      render();
+      return;
+    }
+    if (el.id === 'mh-cycle-fit' && state.reader) {
+      state.prefs.fitMode = state.prefs.fitMode === 'width' ? 'screen' : 'width';
+      saveJson(STORAGE_KEYS.PREFS, state.prefs);
+      render();
+      return;
+    }
+    if (el.id === 'mh-cycle-bg' && state.reader) {
+      const seq = ['black', 'dark', 'paper'];
+      state.prefs.readerBg = seq[(seq.indexOf(state.prefs.readerBg) + 1) % seq.length];
+      saveJson(STORAGE_KEYS.PREFS, state.prefs);
+      render();
+      return;
+    }
+    if (el.id === 'mh-toggle-quality' && state.reader) {
+      state.prefs.quality = state.prefs.quality === 'original' ? 'saver' : 'original';
+      saveJson(STORAGE_KEYS.PREFS, state.prefs);
+      toast(`Quality: ${state.prefs.quality === 'original' ? 'Max Original' : 'Data Saver'}`);
+      openChapterReader(state.reader.chapter, state.reader.series, state.reader.chaptersList, state.reader.pageIdx);
+      return;
+    }
+    if (el.id === 'mh-save-page' && state.reader) {
+      const pg = state.reader.pageUrls[state.reader.pageIdx];
+      if (pg && window.DownByIt && window.DownByIt.quickDownload) {
+        const cleanTitle = `${state.reader.series.title} - ${state.reader.chapter.label} - Page ${state.reader.pageIdx + 1}`;
+        window.DownByIt.quickDownload(pg.url, cleanTitle, state.reader.series.cover || '', pg.referer ? { Referer: pg.referer } : {});
+        toast('Saving full-res page…');
+      }
+      return;
+    }
+    if (el.id === 'mh-eb-smaller' && state.reader) {
+      state.prefs.ebookFontPx = Math.max(13, state.prefs.ebookFontPx - 2);
+      saveJson(STORAGE_KEYS.PREFS, state.prefs);
+      render();
+      return;
+    }
+    if (el.id === 'mh-eb-larger' && state.reader) {
+      state.prefs.ebookFontPx = Math.min(28, state.prefs.ebookFontPx + 2);
+      saveJson(STORAGE_KEYS.PREFS, state.prefs);
+      render();
+      return;
+    }
+    if (el.id === 'mh-eb-font' && state.reader) {
+      state.prefs.ebookSerif = !state.prefs.ebookSerif;
+      saveJson(STORAGE_KEYS.PREFS, state.prefs);
+      render();
+    }
+  });
+
+  document.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t.id === 'mh-search-input') {
+      state.searchQuery = t.value;
+    } else if (t.id === 'mh-ch-filter' && state.detail) {
+      state.detail.chFilter = t.value;
+      renderDetailChapterListOnly();
+    } else if (t.id === 'mh-page-scrubber' && state.reader) {
+      const idx = Number(t.value || 0);
+      state.reader.pageIdx = idx;
+      if (effectiveReaderMode(state.reader.series) === 'vertical') {
+        const pgEl = document.getElementById(`mh-page-${idx}`);
+        if (pgEl) pgEl.scrollIntoView({ behavior: 'auto', block: 'start' });
+      } else {
+        render();
+      }
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target && e.target.id === 'mh-search-input') {
+      runSearch(e.target.value);
+    }
+  });
+
+  async function boot() {
+    applyHostTheme();
+    syncNavState();
+    await refreshOfflineIndex();
+    loadDiscover();
+  }
+
+  window.addEventListener('downbyit-ready', boot);
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
+})();
