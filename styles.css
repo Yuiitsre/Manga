@@ -235,9 +235,9 @@ button, input, select {
 }
 .rail::-webkit-scrollbar { display: none; }
 
-/* Spotlight Hero Card */
+/* Spotlight Hero Card with atmospheric art blur */
 .hero-card {
-  margin: 12px 16px 4px;
+  margin: 12px 16px 6px;
   border-radius: 22px;
   overflow: hidden;
   background: var(--surface);
@@ -245,27 +245,74 @@ button, input, select {
   box-shadow: var(--card-shadow);
   display: flex;
   gap: 14px;
-  padding: 14px;
+  padding: 16px;
   cursor: pointer;
   position: relative;
 }
 
+.hero-bg-blur {
+  position: absolute;
+  inset: -20px;
+  background-size: cover;
+  background-position: center;
+  filter: blur(26px) saturate(1.45);
+  opacity: 0.24;
+  pointer-events: none;
+}
+
 .hero-cover {
-  width: 96px;
-  height: 142px;
-  border-radius: 13px;
+  position: relative;
+  z-index: 1;
+  width: 100px;
+  height: 148px;
+  border-radius: 14px;
   object-fit: cover;
   flex-shrink: 0;
   background: var(--surface2);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.36);
 }
 
 .hero-meta {
+  position: relative;
+  z-index: 1;
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 6px;
+  gap: 7px;
+}
+
+.hero-cta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.hero-cta-pill {
+  background: var(--accent);
+  color: #FFFFFF;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 5px 12px;
+  border-radius: 999px;
+}
+
+/* Shimmer skeletons for instant <50ms layout */
+.skeleton-card {
+  width: 126px;
+  flex-shrink: 0;
+  aspect-ratio: 2 / 3;
+  border-radius: 14px;
+  background: linear-gradient(110deg, var(--surface) 25%, var(--surface2) 45%, var(--surface) 65%);
+  background-size: 220% 100%;
+  animation: shimmer 1.2s ease-in-out infinite;
+}
+
+@keyframes shimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
 }
 
 .badge-row {

@@ -355,7 +355,11 @@
 
   /* ===================== DATA LOADERS ====================================== */
 
+  let discoverSeq = 0;
+  let discoverRenderTimer = null;
+
   async function loadDiscover(force = false) {
+    const seq = ++discoverSeq;
     const mode = state.prefs.discoverMode;
     const adultMode = state.prefs.adultMode;
     const genreId = state.discoverGenre || 'all';
@@ -369,12 +373,32 @@
     }
     state.discoverLoading = true;
     render();
-    const feed = await window.MangaHubSources.fetchDiscoverFeed({ mode, adultMode, genreId });
+
+    const feed = await window.MangaHubSources.fetchDiscoverFeed(
+      { mode, adultMode, genreId },
+      (partial) => {
+        if (seq !== discoverSeq) return;
+        state.discoverFeed = partial;
+        state.discoverLoading = false;
+        if (!discoverRenderTimer) {
+          discoverRenderTimer = setTimeout(() => {
+            discoverRenderTimer = null;
+            if (seq === discoverSeq && !state.detail && !state.reader && state.route === '#/discover') {
+              renderDiscoverBodyOnly();
+            }
+          }, 120);
+        }
+      }
+    );
+
+    if (seq !== discoverSeq) return;
+    clearTimeout(discoverRenderTimer);
+    discoverRenderTimer = null;
     memCache[cacheKey] = { ts: Date.now(), data: feed };
-    saveJson(STORAGE_KEYS.FEED_CACHE, Object.fromEntries(Object.entries(memCache).slice(-12)));
+    saveJson(STORAGE_KEYS.FEED_CACHE, Object.fromEntries(Object.entries(memCache).slice(-14)));
     state.discoverFeed = feed;
     state.discoverLoading = false;
-    render();
+    if (!state.detail && !state.reader && state.route === '#/discover') render();
   }
 
   async function runSearch(overrideQuery) {
@@ -522,11 +546,24 @@
       recordHistory(seriesItem, chapter, state.reader.pageIdx, pages.length);
       render();
       restoreReaderScrollPosition();
+      prefetchReaderPages(pages, state.reader.pageIdx);
     } catch (_) {
       if (!state.reader) return;
       state.reader.loading = false;
       state.reader.error = 'Unable to load chapter pages.';
       render();
+    }
+  }
+
+  function prefetchReaderPages(pages, fromIdx) {
+    if (!Array.isArray(pages)) return;
+    for (let i = fromIdx + 1; i <= Math.min(pages.length - 1, fromIdx + 3); i++) {
+      const pg = pages[i];
+      if (pg?.url) {
+        const pre = new Image();
+        pre.referrerPolicy = 'no-referrer';
+        pre.src = pg.url;
+      }
     }
   }
 
@@ -571,13 +608,17 @@
     r.zoomed = false;
     recordHistory(r.series, r.chapter, r.pageIdx, r.pageUrls.length);
     render();
+    prefetchReaderPages(r.pageUrls, r.pageIdx);
   }
 
   /* ===================== NATIVE NAVIGATION HOOKS =========================== */
 
-  window.__downByItNavigateRoute = function (route) {
+  window.__downByItNavigate = function (route) {
     const clean = String(route || '#/discover');
-    if (state.reader) closeReader();
+    if (state.reader) {
+      clearObjectUrls();
+      state.reader = null;
+    }
     if (clean.startsWith('#/')) {
       state.detail = null;
       state.detailStack = [];
@@ -585,18 +626,28 @@
       syncNavState();
       if (clean === '#/library') refreshOfflineIndex().then(render);
       else render();
+      window.scrollTo(0, 0);
     }
   };
 
-  window.__downByItStepBack = function () {
+  window.__downByItBack = function () {
     if (state.reader) { closeReader(); return true; }
     if (state.detail) { closeDetail(); return true; }
     return false;
   };
 
-  window.__downByItReselectRoute = function () {
+  window.__downByItReselect = function () {
+    if (state.reader) return;
+    if (state.detail) { closeDetail(); return; }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
+
+  window.addEventListener('hashchange', () => {
+    const h = window.location.hash;
+    if (h && h.startsWith('#/') && h !== state.route) {
+      window.__downByItNavigate(h);
+    }
+  });
 
   /* ===================== UI RENDERERS ====================================== */
 
@@ -628,15 +679,22 @@
     return 'Safe';
   }
 
-  function renderDiscoverView() {
+  function buildDiscoverBodyHtml() {
     const mode = state.prefs.discoverMode;
-    const genres = getGenresForMode(mode);
     const recentHist = state.history.filter(h => (mode === 'ebooks' ? h.series?.mode === 'ebooks' : h.series?.mode !== 'ebooks')).slice(0, 10);
 
-    let bodyHtml = '';
     if (state.discoverLoading && !state.discoverFeed) {
-      bodyHtml = '<div class="status-box"><div class="spinner"></div><div>Loading worldwide catalog…</div></div>';
-    } else if (state.discoverFeed) {
+      const skelRail = Array.from({ length: 4 }, () => '<div class="skeleton-card"></div>').join('');
+      return `
+        <div class="section-head"><h2 class="section-title">Loading Feed…</h2><span class="section-sub">Fast Parallel</span></div>
+        <div class="rail">${skelRail}</div>
+        <div class="section-head"><h2 class="section-title">Fetching Classics…</h2></div>
+        <div class="rail">${skelRail}</div>
+      `;
+    }
+
+    let bodyHtml = '';
+    if (state.discoverFeed) {
       const { spotlight, rails } = state.discoverFeed;
 
       if (recentHist.length) {
@@ -663,15 +721,20 @@
       if (spotlight) {
         bodyHtml += `
           <div class="hero-card" data-open-item="${esc(spotlight.id)}">
+            ${spotlight.cover ? `<div class="hero-bg-blur" style="background-image:url('${esc(spotlight.cover)}')"></div>` : ''}
             <img class="hero-cover" src="${esc(spotlight.cover || '')}" referrerpolicy="no-referrer" alt="${esc(spotlight.title)}"/>
             <div class="hero-meta">
               <div class="badge-row">
                 <span class="pill-badge">${esc(spotlight.kind || 'Featured')}</span>
                 <span class="pill-badge neutral">${esc(spotlight.source)}</span>
+                ${spotlight.score ? `<span class="pill-badge green">${esc(spotlight.score)}</span>` : ''}
                 ${spotlight.isAdult ? '<span class="pill-badge rose">18+</span>' : ''}
               </div>
               <h2 class="hero-title">${esc(spotlight.title)}</h2>
               <p class="hero-desc">${esc(spotlight.synopsis || spotlight.author || 'Tap to view chapters and highest quality offline options.')}</p>
+              <div class="hero-cta-row">
+                <span class="hero-cta-pill">Read Chapters →</span>
+              </div>
             </div>
           </div>
         `;
@@ -689,6 +752,18 @@
         `;
       }
     }
+    return bodyHtml;
+  }
+
+  function renderDiscoverBodyOnly() {
+    const slot = document.getElementById('mh-discover-body');
+    if (slot) slot.innerHTML = buildDiscoverBodyHtml();
+  }
+
+  function renderDiscoverView() {
+    const mode = state.prefs.discoverMode;
+    const genres = getGenresForMode(mode);
+    const bodyHtml = buildDiscoverBodyHtml();
 
     return `
       <div class="page">
@@ -711,7 +786,7 @@
             <button class="chip ${state.discoverGenre === g.id ? 'active' : ''}" data-discover-genre="${esc(g.id)}">${esc(g.name)}</button>
           `).join('')}
         </div>
-        ${bodyHtml}
+        <div id="mh-discover-body">${bodyHtml}</div>
       </div>
     `;
   }
@@ -1410,8 +1485,16 @@
     }
   });
 
+  let booted = false;
   async function boot() {
     applyHostTheme();
+    if (booted) {
+      syncNavState();
+      return;
+    }
+    booted = true;
+    const h = window.location.hash;
+    if (h && h.startsWith('#/')) state.route = h;
     syncNavState();
     await refreshOfflineIndex();
     loadDiscover();

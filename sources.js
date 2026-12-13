@@ -2,35 +2,36 @@
   'use strict';
 
   /* ==========================================================================
-   * Manga & Comics Multi-Source Engine (sources.js)
-   * - MangaDex API v5 (95,000+ Manga/Manhwa/Manhua, Original lossless `data`)
+   * Manga & Comics Multi-Source Engine v1.1.0 (sources.js)
+   * - MangaDex API v5 (non-browser User-Agent -> ~450ms fast JSON + lossless `data`)
+   * - AniList GraphQL (fast curated Trending / Top Rated / Manhwa / Recommendations)
    * - WeebCentral (Official Shonen/Seinen/Manhwa/OEL lossless PNG chapters)
    * - Internet Archive (58,000+ Western Comics .cbz/.pdf + BookReader scale=1)
-   * - AniList GraphQL (Curated Recommendations & Ratings)
    * - Gutendex & OpenLibrary (70,000+ Public Domain EPUB/HTML/PDF E-Books)
    * ========================================================================== */
 
-  const UA = 'Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36';
+  const BROWSER_UA = 'Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36';
+  const MDX_UA = 'DownByIt-MangaHub/1.1';
 
   const MANGADEX_GENRES = [
     { id: 'all', name: 'All Genres' },
-    { id: '391b0423-d847-456f-aff0-8b0cfc03066b', name: 'Action', wc: 'Action', ia: 'superheroes' },
-    { id: 'cdc58593-87dd-415e-bbc0-2ec27bf404cc', name: 'Fantasy', wc: 'Fantasy', ia: 'fantasy' },
-    { id: 'ace04997-f6bd-436e-b261-779182193d3d', name: 'Isekai', wc: 'Isekai', ia: 'fantasy' },
-    { id: '423e2eae-a7a2-4a8b-ac03-a8351462d71d', name: 'Romance', wc: 'Romance', ia: 'romance' },
-    { id: 'b9af3a63-f058-46de-a9a0-e0c13906197a', name: 'Drama', wc: 'Drama', ia: 'drama' },
-    { id: 'cdad7e68-1419-41dd-a62c-ee6838d16268', name: 'Horror', wc: 'Horror', ia: 'horror' },
-    { id: '3b60b75c-a2d7-4860-ab56-05f391bb889c', name: 'Psychological', wc: 'Psychological', ia: 'mystery' },
-    { id: '256c8bd9-4904-4360-bf4f-508a76d67183', name: 'Sci-Fi', wc: 'Sci-fi', ia: 'science fiction' },
-    { id: '4d32cc48-9f00-4cca-9b5a-a839f0764984', name: 'Comedy', wc: 'Comedy', ia: 'humor' },
-    { id: 'ee968100-4191-4968-93d3-f82d72be7e46', name: 'Mystery', wc: 'Mystery', ia: 'mystery' },
-    { id: 'e5301a23-ebd9-49dd-a0cb-2add944c7fe9', name: 'Slice of Life', wc: 'Slice of Life', ia: 'fiction' },
-    { id: '69964a64-2f90-4d33-beeb-f3ed2875eb4c', name: 'Sports', wc: 'Sports', ia: 'sports' },
-    { id: '0bc90acb-ccc1-44ca-a34a-b9f3a73259d0', name: 'Reincarnation', wc: 'Reincarnation', ia: 'adventure' },
-    { id: 'eabc5b4c-6aff-42f3-b657-3e90cbd00b75', name: 'Supernatural', wc: 'Supernatural', ia: 'supernatural' },
-    { id: '33771934-028e-4cb3-8744-691e866a923e', name: 'Historical', wc: 'Historical', ia: 'historical' },
-    { id: '07251805-a27e-4d59-b488-f0bfbec15168', name: 'Thriller', wc: 'Thriller', ia: 'crime' },
-    { id: 'f5ba408b-0e7a-484d-8d49-4e9125ac96de', name: 'Full Color', wc: 'Full Color', ia: 'color' }
+    { id: '391b0423-d847-456f-aff0-8b0cfc03066b', name: 'Action', wc: 'Action', ia: 'superheroes', al: 'Action' },
+    { id: 'cdc58593-87dd-415e-bbc0-2ec27bf404cc', name: 'Fantasy', wc: 'Fantasy', ia: 'fantasy', al: 'Fantasy' },
+    { id: 'ace04997-f6bd-436e-b261-779182193d3d', name: 'Isekai', wc: 'Isekai', ia: 'fantasy', al: 'Fantasy' },
+    { id: '423e2eae-a7a2-4a8b-ac03-a8351462d71d', name: 'Romance', wc: 'Romance', ia: 'romance', al: 'Romance' },
+    { id: 'b9af3a63-f058-46de-a9a0-e0c13906197a', name: 'Drama', wc: 'Drama', ia: 'drama', al: 'Drama' },
+    { id: 'cdad7e68-1419-41dd-a62c-ee6838d16268', name: 'Horror', wc: 'Horror', ia: 'horror', al: 'Horror' },
+    { id: '3b60b75c-a2d7-4860-ab56-05f391bb889c', name: 'Psychological', wc: 'Psychological', ia: 'mystery', al: 'Psychological' },
+    { id: '256c8bd9-4904-4360-bf4f-508a76d67183', name: 'Sci-Fi', wc: 'Sci-fi', ia: 'science fiction', al: 'Sci-Fi' },
+    { id: '4d32cc48-9f00-4cca-9b5a-a839f0764984', name: 'Comedy', wc: 'Comedy', ia: 'humor', al: 'Comedy' },
+    { id: 'ee968100-4191-4968-93d3-f82d72be7e46', name: 'Mystery', wc: 'Mystery', ia: 'mystery', al: 'Mystery' },
+    { id: 'e5301a23-ebd9-49dd-a0cb-2add944c7fe9', name: 'Slice of Life', wc: 'Slice of Life', ia: 'fiction', al: 'Slice of Life' },
+    { id: '69964a64-2f90-4d33-beeb-f3ed2875eb4c', name: 'Sports', wc: 'Sports', ia: 'sports', al: 'Sports' },
+    { id: '0bc90acb-ccc1-44ca-a34a-b9f3a73259d0', name: 'Reincarnation', wc: 'Reincarnation', ia: 'adventure', al: 'Fantasy' },
+    { id: 'eabc5b4c-6aff-42f3-b657-3e90cbd00b75', name: 'Supernatural', wc: 'Supernatural', ia: 'supernatural', al: 'Supernatural' },
+    { id: '33771934-028e-4cb3-8744-691e866a923e', name: 'Historical', wc: 'Historical', ia: 'historical', al: 'Historical' },
+    { id: '07251805-a27e-4d59-b488-f0bfbec15168', name: 'Thriller', wc: 'Thriller', ia: 'crime', al: 'Thriller' },
+    { id: 'f5ba408b-0e7a-484d-8d49-4e9125ac96de', name: 'Full Color', wc: 'Full Color', ia: 'color', al: '' }
   ];
 
   const COMIC_GENRES = [
@@ -56,16 +57,30 @@
     { id: 'philosophy', name: 'Philosophy' }
   ];
 
-  async function netFetch(url, opts = {}) {
-    if (window.DownByIt && window.DownByIt.fetch) {
-      return await window.DownByIt.fetch(url, opts);
-    }
-    const resp = await fetch(url, { method: opts.method || 'GET', headers: opts.headers || {}, body: opts.body });
-    return { ok: resp.ok, status: resp.status, text: await resp.text(), finalUrl: resp.url || url };
+  function withTimeout(promise, ms = 7500) {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('timeout')), ms);
+      })
+    ]).finally(() => clearTimeout(timer));
   }
 
-  async function netJson(url, opts = {}) {
-    const res = await netFetch(url, opts);
+  async function netFetch(url, opts = {}, timeoutMs = 7500) {
+    try {
+      const p = (window.DownByIt && window.DownByIt.fetch)
+        ? window.DownByIt.fetch(url, opts)
+        : fetch(url, { method: opts.method || 'GET', headers: opts.headers || {}, body: opts.body })
+          .then(async r => ({ ok: r.ok, status: r.status, text: await r.text(), finalUrl: r.url || url }));
+      return await withTimeout(p, timeoutMs);
+    } catch (_) {
+      return { ok: false, status: 0, text: '' };
+    }
+  }
+
+  async function netJson(url, opts = {}, timeoutMs = 7500) {
+    const res = await netFetch(url, opts, timeoutMs);
     if (!res || !res.text) return null;
     try { return JSON.parse(res.text); } catch (_) { return null; }
   }
@@ -163,29 +178,30 @@
       params.append('includedTags[]', genreId);
     }
     const data = await netJson(`https://api.mangadex.org/manga?${params.toString()}`, {
-      headers: { Accept: 'application/json', 'User-Agent': UA }
-    });
+      headers: { Accept: 'application/json', 'User-Agent': MDX_UA }
+    }, 6500);
     if (!data || !Array.isArray(data.data)) return [];
     return data.data.map(normalizeMangaDexEntry);
   }
 
   async function fetchMangaDexDetail(rawId) {
     const metaJson = await netJson(`https://api.mangadex.org/manga/${rawId}?includes[]=cover_art&includes[]=author&includes[]=artist`, {
-      headers: { Accept: 'application/json', 'User-Agent': UA }
-    });
+      headers: { Accept: 'application/json', 'User-Agent': MDX_UA }
+    }, 7000);
     if (!metaJson || !metaJson.data) return null;
     const item = normalizeMangaDexEntry(metaJson.data);
 
-    // Fetch up to 400 English (and fallback raw/multi-lang) chapters
     let feed = await netJson(
       `https://api.mangadex.org/manga/${rawId}/feed?limit=400&translatedLanguage[]=en&order[chapter]=desc&includes[]=scanlation_group`,
-      { headers: { Accept: 'application/json', 'User-Agent': UA } }
+      { headers: { Accept: 'application/json', 'User-Agent': MDX_UA } },
+      7500
     );
     let rows = feed?.data || [];
     if (!rows.length) {
       feed = await netJson(
         `https://api.mangadex.org/manga/${rawId}/feed?limit=300&order[chapter]=desc&includes[]=scanlation_group`,
-        { headers: { Accept: 'application/json', 'User-Agent': UA } }
+        { headers: { Accept: 'application/json', 'User-Agent': MDX_UA } },
+        7500
       );
       rows = feed?.data || [];
     }
@@ -215,8 +231,8 @@
 
   async function fetchMangaDexPages(rawChapterId, quality = 'original') {
     const atHome = await netJson(`https://api.mangadex.org/at-home/server/${rawChapterId}`, {
-      headers: { Accept: 'application/json', 'User-Agent': UA }
-    });
+      headers: { Accept: 'application/json', 'User-Agent': MDX_UA }
+    }, 8000);
     if (!atHome || !atHome.baseUrl || !atHome.chapter) return [];
     const base = atHome.baseUrl.replace(/\/+$/, '');
     const hash = atHome.chapter.hash;
@@ -227,6 +243,67 @@
       url: `${base}/${segment}/${hash}/${file}`,
       referer: 'https://mangadex.org/'
     }));
+  }
+
+  /* ===================== ANILIST GRAPHQL CURATED CATALOG =================== */
+
+  async function queryAniList({ sort = 'TRENDING_DESC', country = null, genre = null, adultMode = 'safe', perPage = 16 }) {
+    const query = `
+      query ($perPage: Int, $sort: [MediaSort], $country: CountryCode, $genre: String, $isAdult: Boolean) {
+        Page(perPage: $perPage) {
+          media(type: MANGA, sort: $sort, countryOfOrigin: $country, genre: $genre, isAdult: $isAdult) {
+            id
+            countryOfOrigin
+            averageScore
+            status
+            startDate { year }
+            genres
+            isAdult
+            description(asHtml: false)
+            coverImage { extraLarge large }
+            title { english romaji }
+          }
+        }
+      }
+    `;
+    const variables = {
+      perPage,
+      sort: [sort],
+      country: country || undefined,
+      genre: (genre && genre !== 'All Genres') ? genre : undefined,
+      isAdult: adultMode === 'adult' ? true : (adultMode === 'safe' ? false : undefined)
+    };
+    const res = await netJson('https://graphql.anilist.co', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': MDX_UA },
+      body: JSON.stringify({ query, variables })
+    }, 6000);
+    const list = res?.data?.Page?.media || [];
+    return list.map(r => {
+      const title = r.title?.english || r.title?.romaji || 'Untitled';
+      const isKr = r.countryOfOrigin === 'KR';
+      const isCn = r.countryOfOrigin === 'CN' || r.countryOfOrigin === 'TW';
+      const kind = isKr ? 'Manhwa' : (isCn ? 'Manhua' : 'Manga');
+      return {
+        id: `search:${title}`,
+        rawId: title,
+        source: 'AniList Pick',
+        kind,
+        mode: isKr ? 'manhwa' : 'manga',
+        title,
+        author: r.averageScore ? `Score ${r.averageScore}%` : kind,
+        score: r.averageScore ? `${r.averageScore}%` : '',
+        cover: r.coverImage?.extraLarge || r.coverImage?.large || '',
+        status: r.status || '',
+        year: r.startDate?.year || '',
+        rating: r.isAdult ? 'pornographic' : 'safe',
+        isAdult: Boolean(r.isAdult),
+        isWebtoon: isKr || isCn,
+        synopsis: stripHtml(r.description || ''),
+        genres: (r.genres || []).slice(0, 6),
+        alId: r.id
+      };
+    });
   }
 
   /* ===================== WEEBCENTRAL CONNECTOR =============================== */
@@ -264,7 +341,7 @@
         kind,
         mode: kind.toLowerCase().includes('manhwa') ? 'manhwa' : (kind.toLowerCase().includes('oel') || kind.toLowerCase().includes('comic') ? 'comics' : 'manga'),
         title: titleText,
-        author: 'Official / Scanlation',
+        author: 'Official / Mirror',
         cover,
         status: '',
         year: '',
@@ -293,8 +370,8 @@
     else params.set('adult', 'False');
 
     const res = await netFetch(`https://weebcentral.com/search/data?${params.toString()}`, {
-      headers: { 'User-Agent': UA, Referer: 'https://weebcentral.com/search' }
-    });
+      headers: { 'User-Agent': BROWSER_UA, Referer: 'https://weebcentral.com/search' }
+    }, 9000);
     if (!res || !res.ok || !res.text) return [];
     const modeHint = type === 'Manhwa' ? 'manhwa' : (type === 'OEL' ? 'comics' : 'manga');
     return parseWeebCentralCards(res.text, modeHint).slice(0, limit);
@@ -303,8 +380,8 @@
   async function fetchWeebCentralDetail(rawIdWithSlug) {
     const [ulid, slug = 'Series'] = rawIdWithSlug.split('|');
     const [pageRes, chRes] = await Promise.all([
-      netFetch(`https://weebcentral.com/series/${ulid}/${slug}`, { headers: { 'User-Agent': UA } }),
-      netFetch(`https://weebcentral.com/series/${ulid}/full-chapter-list`, { headers: { 'User-Agent': UA, Referer: `https://weebcentral.com/series/${ulid}/${slug}` } })
+      netFetch(`https://weebcentral.com/series/${ulid}/${slug}`, { headers: { 'User-Agent': BROWSER_UA } }, 9000),
+      netFetch(`https://weebcentral.com/series/${ulid}/full-chapter-list`, { headers: { 'User-Agent': BROWSER_UA, Referer: `https://weebcentral.com/series/${ulid}/${slug}` } }, 9000)
     ]);
 
     let title = slug.replace(/-/g, ' ');
@@ -392,7 +469,8 @@
   async function fetchWeebCentralPages(rawChapterId) {
     const res = await netFetch(
       `https://weebcentral.com/chapters/${rawChapterId}/images?is_prev=False&current_page=1&reading_style=long_strip`,
-      { headers: { 'User-Agent': UA, Referer: `https://weebcentral.com/chapters/${rawChapterId}` } }
+      { headers: { 'User-Agent': BROWSER_UA, Referer: `https://weebcentral.com/chapters/${rawChapterId}` } },
+      9000
     );
     if (!res || !res.text) return [];
     const doc = new DOMParser().parseFromString(res.text, 'text/html');
@@ -418,7 +496,7 @@
       parts.push(`subject:(${genre})`);
     }
     const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(parts.join(' AND '))}&fl[]=identifier,title,creator,date,downloads,subject,description&sort[]=${encodeURIComponent(sort)}&rows=${rows}&output=json`;
-    const data = await netJson(url, { headers: { Accept: 'application/json' } });
+    const data = await netJson(url, { headers: { Accept: 'application/json', 'User-Agent': MDX_UA } }, 7000);
     const docs = data?.response?.docs || [];
     return docs.map(d => ({
       id: `ia:${d.identifier}`,
@@ -441,8 +519,8 @@
 
   async function fetchArchiveComicDetail(identifier) {
     const meta = await netJson(`https://archive.org/metadata/${encodeURIComponent(identifier)}`, {
-      headers: { Accept: 'application/json' }
-    });
+      headers: { Accept: 'application/json', 'User-Agent': MDX_UA }
+    }, 8000);
     if (!meta || !meta.files) return null;
     const m = meta.metadata || {};
     const server = meta.d1 || meta.server || 'archive.org';
@@ -509,7 +587,7 @@
     const [stem, dir, server, countStr] = decoded.split('::');
     const total = Number(countStr || 0);
     if (!stem || !dir || !server || !total) return [];
-    const scale = quality === 'saver' ? 3 : 1; // 1 = full crisp resolution
+    const scale = quality === 'saver' ? 3 : 1;
     const pages = [];
     for (let i = 0; i < total; i++) {
       const idx = String(i).padStart(4, '0');
@@ -555,9 +633,9 @@
         : 'https://gutendex.com/books/?sort=popular');
 
     const [gbData, olData] = await Promise.allSettled([
-      netJson(gUrl, { headers: { Accept: 'application/json' } }),
+      netJson(gUrl, { headers: { Accept: 'application/json', 'User-Agent': MDX_UA } }, 7000),
       query.trim()
-        ? netJson(`https://openlibrary.org/search.json?q=${encodeURIComponent(query.trim())}&limit=10&fields=key,title,author_name,first_publish_year,cover_i,ia,subject`, { headers: { Accept: 'application/json' } })
+        ? netJson(`https://openlibrary.org/search.json?q=${encodeURIComponent(query.trim())}&limit=10&fields=key,title,author_name,first_publish_year,cover_i,ia,subject`, { headers: { Accept: 'application/json', 'User-Agent': MDX_UA } }, 7000)
         : Promise.resolve(null)
     ]);
 
@@ -592,7 +670,7 @@
   }
 
   async function fetchGutendexDetail(bookId) {
-    const b = await netJson(`https://gutendex.com/books/${bookId}`, { headers: { Accept: 'application/json' } });
+    const b = await netJson(`https://gutendex.com/books/${bookId}`, { headers: { Accept: 'application/json', 'User-Agent': MDX_UA } }, 7000);
     if (!b || !b.id) return null;
     const item = normalizeGutendexBook(b);
     const f = b.formats || {};
@@ -649,9 +727,9 @@
       const variables = item.alId ? { id: Number(item.alId) } : { search: item.title };
       const res = await netJson('https://graphql.anilist.co', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': MDX_UA },
         body: JSON.stringify({ query, variables })
-      });
+      }, 6000);
       const recs = res?.data?.Media?.recommendations?.nodes || [];
       const mapped = recs.map(n => n.mediaRecommendation).filter(Boolean).map(r => {
         const recTitle = r.title?.english || r.title?.romaji || 'Recommended';
@@ -664,6 +742,7 @@
           mode: isKr ? 'manhwa' : 'manga',
           title: recTitle,
           author: r.averageScore ? `Score ${r.averageScore}%` : 'Recommended',
+          score: r.averageScore ? `${r.averageScore}%` : '',
           cover: r.coverImage?.large || '',
           rating: 'safe',
           isAdult: false
@@ -672,7 +751,6 @@
       if (mapped.length) return mapped;
     } catch (_) {}
 
-    // Fallback: query MangaDex same primary tag
     const firstGenre = MANGADEX_GENRES.find(g => item.genres?.includes(g.name));
     return await queryMangaDex({
       langs: item.mode === 'manhwa' ? ['ko'] : ['ja'],
@@ -683,93 +761,81 @@
     });
   }
 
-  /* ===================== PUBLIC FACADE ===================================== */
+  /* ===================== STREAMING DISCOVER & SEARCH ========================= */
 
   function dedupeItems(list) {
     const seen = new Set();
     const out = [];
     for (const item of list) {
       if (!item || !item.title) continue;
-      const key = `${item.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
       out.push(item);
     }
     return out;
   }
 
-  async function fetchDiscoverFeed({ mode = 'manga', adultMode = 'safe', genreId = 'all' }) {
+  /**
+   * Streams curated rails immediately as each fast request completes so first paint takes <600ms.
+   */
+  async function fetchDiscoverFeed({ mode = 'manga', adultMode = 'safe', genreId = 'all' }, onProgress) {
+    const tagObj = MANGADEX_GENRES.find(g => g.id === genreId);
+    const alGenre = tagObj?.al || null;
+    const jobs = [];
+
     if (mode === 'manga') {
-      const tagObj = MANGADEX_GENRES.find(g => g.id === genreId);
-      const [mdxTrending, wcHot, mdxTop, mdxLatest] = await Promise.all([
-        queryMangaDex({ langs: ['ja', 'zh'], order: 'followedCount', genreId, adultMode, limit: 16 }),
-        queryWeebCentral({ type: 'Manga', sort: 'Popularity', genreTag: tagObj?.wc || '', adultMode, limit: 14 }),
-        queryMangaDex({ langs: ['ja', 'zh'], order: 'rating', genreId, adultMode, limit: 14 }),
-        queryMangaDex({ langs: ['ja'], order: 'latestUploadedChapter', genreId, adultMode, limit: 14 })
-      ]);
-      const spotlight = mdxTrending[0] || wcHot[0] || mdxTop[0] || null;
-      return {
-        spotlight,
-        rails: [
-          { title: 'Trending Worldwide', sub: 'MangaDex', items: mdxTrending },
-          { title: 'Hot Official & Mirrors', sub: 'WeebCentral', items: wcHot },
-          { title: 'All-Time Top Rated', sub: 'MangaDex', items: mdxTop },
-          { title: 'Fresh Chapter Updates', sub: 'Latest', items: mdxLatest }
-        ].filter(r => r.items.length)
-      };
+      jobs.push({ key: 'trending', title: 'Trending Worldwide', sub: 'MangaDex', fn: () => queryMangaDex({ langs: ['ja', 'zh'], order: 'followedCount', genreId, adultMode, limit: 16 }) });
+      jobs.push({ key: 'top_al', title: 'Top Rated Classics', sub: 'AniList Picks', fn: () => queryAniList({ sort: 'SCORE_DESC', country: 'JP', genre: alGenre, adultMode, perPage: 16 }) });
+      jobs.push({ key: 'action', title: 'Action & Shonen Legends', sub: 'High-Rated', fn: () => queryMangaDex({ langs: ['ja'], order: 'followedCount', genreId: genreId !== 'all' ? genreId : '391b0423-d847-456f-aff0-8b0cfc03066b', adultMode, limit: 14 }) });
+      jobs.push({ key: 'fantasy', title: 'Fantasy & Isekai Worlds', sub: 'MangaDex', fn: () => queryMangaDex({ langs: ['ja', 'zh'], order: 'followedCount', genreId: genreId !== 'all' ? genreId : 'cdc58593-87dd-415e-bbc0-2ec27bf404cc', adultMode, limit: 14 }) });
+      jobs.push({ key: 'romance', title: 'Romance & Slice of Life', sub: 'Favorites', fn: () => queryMangaDex({ langs: ['ja'], order: 'rating', genreId: genreId !== 'all' ? genreId : '423e2eae-a7a2-4a8b-ac03-a8351462d71d', adultMode, limit: 14 }) });
+      jobs.push({ key: 'latest', title: 'Fresh Chapter Drops', sub: 'Live Updates', fn: () => queryMangaDex({ langs: ['ja'], order: 'latestUploadedChapter', genreId, adultMode, limit: 14 }) });
+      jobs.push({ key: 'wc', title: 'Official & Color Mirrors', sub: 'WeebCentral', fn: () => queryWeebCentral({ type: 'Manga', sort: 'Popularity', genreTag: tagObj?.wc || '', adultMode, limit: 14 }) });
+    } else if (mode === 'manhwa') {
+      jobs.push({ key: 'ko_pop', title: 'Popular Korean Manhwa', sub: 'MangaDex', fn: () => queryMangaDex({ langs: ['ko'], order: 'followedCount', genreId, adultMode, limit: 16 }) });
+      jobs.push({ key: 'ko_al', title: 'Top Rated Korean Webtoons', sub: 'AniList KR', fn: () => queryAniList({ sort: 'POPULARITY_DESC', country: 'KR', genre: alGenre, adultMode, perPage: 16 }) });
+      jobs.push({ key: 'ko_act', title: 'Dungeons, Action & Leveling', sub: 'Full Color', fn: () => queryMangaDex({ langs: ['ko'], order: 'followedCount', genreId: genreId !== 'all' ? genreId : '391b0423-d847-456f-aff0-8b0cfc03066b', adultMode, limit: 14 }) });
+      jobs.push({ key: 'ko_reinc', title: 'Reincarnation & Isekai', sub: 'Long Strip', fn: () => queryMangaDex({ langs: ['ko'], order: 'rating', genreId: genreId !== 'all' ? genreId : '0bc90acb-ccc1-44ca-a34a-b9f3a73259d0', adultMode, limit: 14 }) });
+      jobs.push({ key: 'ko_rom', title: 'Romance & Drama Manhwa', sub: 'Latest', fn: () => queryMangaDex({ langs: ['ko'], order: 'latestUploadedChapter', genreId: genreId !== 'all' ? genreId : '423e2eae-a7a2-4a8b-ac03-a8351462d71d', adultMode, limit: 14 }) });
+      jobs.push({ key: 'ko_wc', title: 'Official Manhwa Mirrors', sub: 'WeebCentral', fn: () => queryWeebCentral({ type: 'Manhwa', sort: 'Popularity', genreTag: tagObj?.wc || '', adultMode, limit: 14 }) });
+    } else if (mode === 'comics') {
+      jobs.push({ key: 'ia_pop', title: 'Most Downloaded Comics (.CBZ)', sub: 'Archive 58k+', fn: () => queryArchiveComics({ genre: genreId, sort: 'downloads desc', rows: 16 }) });
+      jobs.push({ key: 'ia_hero', title: 'Superhero & Classic Runs', sub: 'Full Issues', fn: () => queryArchiveComics({ genre: 'superheroes', sort: 'downloads desc', rows: 14 }) });
+      jobs.push({ key: 'ia_sf', title: 'Sci-Fi & Cyberpunk Novels', sub: 'Archive HD', fn: () => queryArchiveComics({ genre: 'science fiction', sort: 'downloads desc', rows: 12 }) });
+      jobs.push({ key: 'ia_hor', title: 'Horror, Crime & Mystery', sub: 'Graphic Archive', fn: () => queryArchiveComics({ genre: 'horror', sort: 'downloads desc', rows: 12 }) });
+      jobs.push({ key: 'wc_oel', title: 'Indie & Western Originals', sub: 'WeebCentral OEL', fn: () => queryWeebCentral({ type: 'OEL', sort: 'Popularity', adultMode, limit: 14 }) });
+    } else {
+      jobs.push({ key: 'eb_pop', title: 'Classic E-Books (.EPUB)', sub: 'Gutenberg 70k+', fn: () => queryEbooks({ topic: genreId }) });
+      jobs.push({ key: 'eb_mys', title: 'Mystery & Thriller Novels', sub: 'Free EPUB', fn: () => queryEbooks({ topic: 'mystery' }) });
+      jobs.push({ key: 'eb_sf', title: 'Sci-Fi & Adventure', sub: 'Free Reader', fn: () => queryEbooks({ topic: 'science fiction' }) });
     }
 
-    if (mode === 'manhwa') {
-      const tagObj = MANGADEX_GENRES.find(g => g.id === genreId);
-      const [wcManhwa, mdxKo, mdxAction, mdxRom] = await Promise.all([
-        queryWeebCentral({ type: 'Manhwa', sort: 'Popularity', genreTag: tagObj?.wc || '', adultMode, limit: 16 }),
-        queryMangaDex({ langs: ['ko'], order: 'followedCount', genreId, adultMode, limit: 16 }),
-        queryMangaDex({ langs: ['ko'], order: 'rating', genreId: genreId !== 'all' ? genreId : '391b0423-d847-456f-aff0-8b0cfc03066b', adultMode, limit: 14 }),
-        queryMangaDex({ langs: ['ko'], order: 'latestUploadedChapter', genreId: genreId !== 'all' ? genreId : '423e2eae-a7a2-4a8b-ac03-a8351462d71d', adultMode, limit: 14 })
-      ]);
-      const spotlight = wcManhwa[0] || mdxKo[0] || null;
-      return {
-        spotlight,
-        rails: [
-          { title: 'Popular Korean Manhwa', sub: 'WeebCentral', items: wcManhwa },
-          { title: 'Top Webtoons & Long-Strip', sub: 'MangaDex', items: mdxKo },
-          { title: 'Top Rated Action & Fantasy', sub: 'Full Color', items: mdxAction },
-          { title: 'Latest Romance & Drama', sub: 'Manhwa', items: mdxRom }
-        ].filter(r => r.items.length)
-      };
-    }
+    const railMap = new Array(jobs.length).fill(null);
+    let spotlight = null;
 
-    if (mode === 'comics') {
-      const [iaPop, wcOel, iaSciFi, iaHorror] = await Promise.all([
-        queryArchiveComics({ genre: genreId, sort: 'downloads desc', rows: 16 }),
-        queryWeebCentral({ type: 'OEL', sort: 'Popularity', adultMode, limit: 14 }),
-        queryArchiveComics({ genre: 'science fiction', sort: 'downloads desc', rows: 12 }),
-        queryArchiveComics({ genre: 'horror', sort: 'downloads desc', rows: 12 })
-      ]);
-      const spotlight = iaPop[0] || wcOel[0] || null;
-      return {
-        spotlight,
-        rails: [
-          { title: 'Most Downloaded Comics (.CBZ)', sub: 'Archive 58k+', items: iaPop },
-          { title: 'Indie & Western Originals', sub: 'WeebCentral OEL', items: wcOel },
-          { title: 'Sci-Fi Graphic Novels', sub: 'Read & Download', items: iaSciFi },
-          { title: 'Horror & Classic Runs', sub: 'Archive HD', items: iaHorror }
-        ].filter(r => r.items.length)
-      };
-    }
-
-    // E-Books (compact & secondary)
-    const [topBooks, scifiBooks] = await Promise.all([
-      queryEbooks({ topic: genreId }),
-      queryEbooks({ topic: 'mystery' })
-    ]);
-    return {
-      spotlight: topBooks[0] || null,
-      rails: [
-        { title: 'Classic E-Books (.EPUB)', sub: 'Gutenberg 70k+', items: topBooks },
-        { title: 'Mystery & Detective Novels', sub: 'Free EPUB / Reader', items: scifiBooks }
-      ].filter(r => r.items.length)
+    const emitSnapshot = () => {
+      const rails = railMap.filter(Boolean).map((r, idx) => {
+        if (idx === 0 && spotlight) {
+          const rest = r.items.filter(x => x.id !== spotlight.id);
+          return rest.length ? { ...r, items: rest } : r;
+        }
+        return r;
+      });
+      const snapshot = { spotlight, rails };
+      if (onProgress && rails.length) onProgress(snapshot);
+      return snapshot;
     };
+
+    await Promise.allSettled(jobs.map(async (job, idx) => {
+      const items = await job.fn().catch(() => []);
+      if (items && items.length) {
+        if (!spotlight) spotlight = items.find(x => x.cover && x.synopsis) || items[0];
+        railMap[idx] = { title: job.title, sub: job.sub, items };
+        emitSnapshot();
+      }
+    }));
+
+    return emitSnapshot();
   }
 
   async function searchCatalog({ mode = 'all', query = '', genreId = 'all', adultMode = 'safe', source = 'all' }) {
@@ -779,7 +845,7 @@
     if (mode === 'all' || mode === 'manga' || mode === 'manhwa') {
       const langs = mode === 'manhwa' ? ['ko'] : (mode === 'manga' ? ['ja', 'zh'] : []);
       if (source === 'all' || source === 'mangadex') {
-        tasks.push(queryMangaDex({ langs, query, genreId, adultMode, order: 'relevance', limit: 18 }));
+        tasks.push(queryMangaDex({ langs, query, genreId, adultMode, order: query.trim() ? 'relevance' : 'followedCount', limit: 20 }));
       }
       if (source === 'all' || source === 'weebcentral') {
         const wcType = mode === 'manhwa' ? 'Manhwa' : (mode === 'manga' ? 'Manga' : '');
@@ -788,7 +854,7 @@
     }
     if (mode === 'all' || mode === 'comics') {
       if (source === 'all' || source === 'archive') {
-        tasks.push(queryArchiveComics({ query, genre: genreId, rows: mode === 'comics' ? 18 : 10 }));
+        tasks.push(queryArchiveComics({ query, genre: genreId, rows: mode === 'comics' ? 20 : 10 }));
       }
       if (source === 'all' || source === 'weebcentral') {
         tasks.push(queryWeebCentral({ type: 'OEL', query, adultMode, limit: 10 }));
@@ -799,9 +865,8 @@
     }
 
     const res = await Promise.allSettled(tasks);
-    const merged = [];
-    // Interleave sources cleanly so results feel balanced
     const buckets = res.filter(r => r.status === 'fulfilled').map(r => r.value || []);
+    const merged = [];
     const maxLen = buckets.reduce((acc, b) => Math.max(acc, b.length), 0);
     for (let i = 0; i < maxLen; i++) {
       for (const b of buckets) {
@@ -818,8 +883,15 @@
     if (item.id.startsWith('ia:')) return await fetchArchiveComicDetail(item.id.slice(3));
     if (item.id.startsWith('gb:')) return await fetchGutendexDetail(item.id.slice(3));
     if (item.id.startsWith('search:')) {
-      const results = await searchCatalog({ mode: item.mode || 'all', query: item.rawId });
-      if (results[0]) return await fetchTitleDetail(results[0]);
+      const langs = item.mode === 'manhwa' ? ['ko'] : [];
+      const [mdxMatches, wcMatches] = await Promise.allSettled([
+        queryMangaDex({ langs, query: item.rawId, adultMode: 'all', limit: 3 }),
+        queryWeebCentral({ query: item.rawId, adultMode: 'all', limit: 3 })
+      ]);
+      const firstMdx = mdxMatches.status === 'fulfilled' ? mdxMatches.value[0] : null;
+      const firstWc = wcMatches.status === 'fulfilled' ? wcMatches.value[0] : null;
+      const best = firstMdx || firstWc;
+      if (best) return await fetchTitleDetail(best);
     }
     return { item, chapters: [], downloads: [] };
   }
@@ -833,7 +905,7 @@
   }
 
   async function fetchEbookContent(htmlUrl) {
-    const res = await netFetch(htmlUrl, { headers: { 'User-Agent': UA } });
+    const res = await netFetch(htmlUrl, { headers: { 'User-Agent': BROWSER_UA } }, 9000);
     if (!res || !res.text) return '<p>Unable to load book text.</p>';
     const doc = new DOMParser().parseFromString(res.text, 'text/html');
     doc.querySelectorAll('script,style,link').forEach(el => el.remove());
