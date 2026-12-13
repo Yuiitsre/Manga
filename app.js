@@ -16,7 +16,7 @@
     READ_CH: 'mh_read_chapters_v1',
     RECENT_Q: 'mh_recent_queries_v1',
     PREFS: 'mh_reader_prefs_v1',
-    FEED_CACHE: 'mh_feed_cache_v4',
+    FEED_CACHE: 'mh_feed_cache_v5',
     CH_THUMBS: 'mh_ch_thumbs_v3'
   };
 
@@ -1449,9 +1449,12 @@
         ${totalChunks > 1 ? `
           <div class="chip-row" style="padding-top:0;padding-bottom:10px">
             ${Array.from({ length: totalChunks }, (_, i) => {
-              const sIdx = i * CH_PAGE_SIZE + 1;
-              const eIdx = Math.min(filtered.length, (i + 1) * CH_PAGE_SIZE);
-              return `<button class="chip ${chunk === i ? 'active' : ''}" data-ch-chunk="${i}">${sIdx}–${eIdx}</button>`;
+              const firstItem = filtered[i * CH_PAGE_SIZE];
+              const lastItem = filtered[Math.min(filtered.length - 1, (i + 1) * CH_PAGE_SIZE - 1)];
+              const n1 = firstItem && firstItem.num > 0 ? firstItem.num : (i * CH_PAGE_SIZE + 1);
+              const n2 = lastItem && lastItem.num > 0 ? lastItem.num : Math.min(filtered.length, (i + 1) * CH_PAGE_SIZE);
+              const lbl = n1 === n2 ? `Ch. ${n1}` : `${n1}–${n2}`;
+              return `<button class="chip ${chunk === i ? 'active' : ''}" data-ch-chunk="${i}">${esc(lbl)}</button>`;
             }).join('')}
           </div>
         ` : ''}
