@@ -16,8 +16,8 @@
     READ_CH: 'mh_read_chapters_v1',
     RECENT_Q: 'mh_recent_queries_v1',
     PREFS: 'mh_reader_prefs_v1',
-    FEED_CACHE: 'mh_feed_cache_v1',
-    CH_THUMBS: 'mh_ch_thumbs_v2'
+    FEED_CACHE: 'mh_feed_cache_v3',
+    CH_THUMBS: 'mh_ch_thumbs_v3'
   };
 
   const DEFAULT_PREFS = {
@@ -195,6 +195,84 @@
 
   function toast(msg) {
     if (window.DownByIt && window.DownByIt.showToast) window.DownByIt.showToast(msg);
+  }
+
+  function resolvePosterSrc(rawUrl, width = 260) {
+    if (!rawUrl || typeof rawUrl !== 'string') return '';
+    if (
+      rawUrl.startsWith('data:') ||
+      rawUrl.startsWith('blob:') ||
+      rawUrl.includes('.wp.com/') ||
+      rawUrl.includes('duckduckgo.com/') ||
+      rawUrl.includes('anilist.co/')
+    ) return rawUrl;
+    const stripped = rawUrl.replace(/^https?:\/\//i, '');
+    let h = 0;
+    for (let i = 0; i < stripped.length; i++) h = (h * 31 + stripped.charCodeAt(i)) | 0;
+    const shard = Math.abs(h) % 4;
+    if (stripped.startsWith('uploads.mangadex.org/') && (stripped.endsWith('.256.jpg') || stripped.endsWith('.512.jpg'))) {
+      return `https://i${shard}.wp.com/${stripped}`;
+    }
+    if (
+      stripped.startsWith('uploads.mangadex.org/') ||
+      stripped.startsWith('archive.org/services/img/') ||
+      stripped.startsWith('temp.compsci88.com/') ||
+      stripped.startsWith('www.gutenberg.org/')
+    ) {
+      const join = stripped.includes('?') ? '&' : '?';
+      return `https://i${shard}.wp.com/${stripped}${join}w=${width}&q=84`;
+    }
+    return rawUrl;
+  }
+
+  function extractRawImgUrl(src) {
+    if (!src) return '';
+    const wp = src.match(/^https:\/\/i\d\.wp\.com\/([^?]+(?:\?.*)?)$/i);
+    if (wp) return `https://${wp[1].replace(/[?&](?:w|q)=\d+/g, '').replace(/\?$/, '')}`;
+    const ddg = src.match(/external-content\.duckduckgo\.com\/iu\/\?u=([^&]+)/i);
+    if (ddg) {
+      try { return decodeURIComponent(ddg[1]); } catch (_) {}
+    }
+    return src;
+  }
+
+  window.__mhImgErr = function (img) {
+    if (!img) return;
+    const tier = Number(img.dataset.errTier || '0');
+    const raw = img.dataset.origSrc || extractRawImgUrl(img.src);
+    if (!raw) { img.style.display = 'none'; return; }
+    if (tier === 0) {
+      img.dataset.errTier = '1';
+      img.src = `https://external-content.duckduckgo.com/iu/?u=${encodeURIComponent(raw)}`;
+      return;
+    }
+    if (tier === 1 && !raw.includes('uploads.mangadex.org') && img.src !== raw) {
+      img.dataset.errTier = '2';
+      img.src = raw;
+      return;
+    }
+    img.dataset.errTier = '3';
+    img.style.display = 'none';
+  };
+
+  function warmFeedCovers(feed) {
+    if (!feed) return;
+    const urls = [];
+    if (feed.spotlight) urls.push(resolvePosterSrc(feed.spotlight.cover || feed.spotlight.coverThumb, 520));
+    for (const r of (feed.rails || []).slice(0, 3)) {
+      for (const it of (r.items || []).slice(0, 6)) {
+        const u = resolvePosterSrc(it.coverThumb || it.cover, 260);
+        if (u) urls.push(u);
+      }
+    }
+    for (const u of urls.slice(0, 14)) {
+      if (warmedImageUrls.has(u)) continue;
+      warmedImageUrls.add(u);
+      const im = new Image();
+      im.referrerPolicy = 'no-referrer';
+      im.decoding = 'async';
+      im.src = u;
+    }
   }
 
   function proxyImg(url, referer) {
@@ -397,13 +475,14 @@
         if (seq !== discoverSeq) return;
         state.discoverFeed = partial;
         state.discoverLoading = false;
+        warmFeedCovers(partial);
         if (!discoverRenderTimer) {
           discoverRenderTimer = setTimeout(() => {
             discoverRenderTimer = null;
             if (seq === discoverSeq && !state.detail && !state.reader && state.route === '#/discover') {
               renderDiscoverBodyOnly();
             }
-          }, 120);
+          }, 80);
         }
       }
     );
@@ -415,6 +494,7 @@
     saveJson(STORAGE_KEYS.FEED_CACHE, Object.fromEntries(Object.entries(memCache).slice(-14)));
     state.discoverFeed = feed;
     state.discoverLoading = false;
+    warmFeedCovers(feed);
     if (!state.detail && !state.reader && state.route === '#/discover') render();
     loadPersonalizedRecs();
   }
@@ -772,15 +852,18 @@
 
   /* ===================== UI RENDERERS ====================================== */
 
-  function renderPosterCard(item, subtitleOverride) {
-    const coverSrc = item.coverThumb || item.cover || '';
+  function renderPosterCard(item, subtitleOverride, priority = false) {
+    const rawCover = item.coverThumb || item.cover || '';
+    const coverSrc = resolvePosterSrc(rawCover, 260);
+    const origRaw = extractRawImgUrl(rawCover);
     const adultTag = item.isAdult ? '<span class="poster-tag adult">18+</span>' : `<span class="poster-tag">${esc(item.kind || 'Manga')}</span>`;
     const matchPct = computeMatchScore(item);
     const matchTag = matchPct >= 82 ? `<span class="poster-match">${matchPct}% Match</span>` : '';
     return `
       <div class="poster-card" data-open-item="${esc(item.id)}">
         <div class="poster-frame">
-          ${coverSrc ? `<img src="${esc(coverSrc)}" referrerpolicy="no-referrer" loading="lazy" decoding="async" alt="${esc(item.title)}" onload="this.classList.add('loaded')" onerror="this.classList.add('loaded');this.style.opacity='0.22'"/>` : ''}
+          <div class="poster-fallback">${esc(item.title)}</div>
+          ${coverSrc ? `<img src="${esc(coverSrc)}" data-orig-src="${esc(origRaw)}" referrerpolicy="no-referrer" loading="${priority ? 'eager' : 'lazy'}" fetchpriority="${priority ? 'high' : 'auto'}" decoding="async" alt="" onerror="window.__mhImgErr(this)"/>` : ''}
           ${adultTag}
           ${matchTag}
         </div>
@@ -828,25 +911,30 @@
             <span class="section-sub">${recentHist.length} active</span>
           </div>
           <div class="rail">
-            ${recentHist.map(h => `
+            ${recentHist.map((h, i) => {
+              const rawC = h.series.coverThumb || h.series.cover || '';
+              const resolvedC = resolvePosterSrc(rawC, 260);
+              return `
               <div class="poster-card" data-resume-series="${esc(h.seriesId)}">
                 <div class="poster-frame">
-                  <img src="${esc(h.series.coverThumb || h.series.cover || '')}" referrerpolicy="no-referrer" loading="lazy" decoding="async" onload="this.classList.add('loaded')" onerror="this.classList.add('loaded');this.style.opacity='0.22'" alt="${esc(h.series.title)}"/>
+                  <div class="poster-fallback">${esc(h.series.title)}</div>
+                  <img src="${esc(resolvedC)}" data-orig-src="${esc(extractRawImgUrl(rawC))}" referrerpolicy="no-referrer" loading="${i < 4 ? 'eager' : 'lazy'}" decoding="async" onerror="window.__mhImgErr(this)" alt=""/>
                   <span class="poster-tag">${esc(h.chapterLabel.slice(0, 14))}</span>
                 </div>
                 <div class="poster-title">${esc(h.series.title)}</div>
                 <div class="poster-sub">Page ${Number(h.pageIdx || 0) + 1}${h.totalPages > 1 ? `/${h.totalPages}` : ''}</div>
-              </div>
-            `).join('')}
+              </div>`;
+            }).join('')}
           </div>
         `;
       }
 
       if (spotlight) {
+        const heroCov = resolvePosterSrc(spotlight.cover || spotlight.coverThumb || '', 520);
         bodyHtml += `
           <div class="hero-card" data-open-item="${esc(spotlight.id)}">
-            ${spotlight.cover ? `<div class="hero-bg-blur" style="background-image:url('${esc(spotlight.cover)}')"></div>` : ''}
-            <img class="hero-cover" src="${esc(spotlight.cover || '')}" referrerpolicy="no-referrer" alt="${esc(spotlight.title)}"/>
+            ${heroCov ? `<div class="hero-bg-blur" style="background-image:url('${esc(heroCov)}')"></div>` : ''}
+            <img class="hero-cover" src="${esc(heroCov)}" data-orig-src="${esc(extractRawImgUrl(spotlight.cover || spotlight.coverThumb || ''))}" referrerpolicy="no-referrer" fetchpriority="high" decoding="async" onerror="window.__mhImgErr(this)" alt=""/>
             <div class="hero-meta">
               <div class="badge-row">
                 <span class="pill-badge">${esc(spotlight.kind || 'Featured')}</span>
@@ -868,14 +956,15 @@
         ? [state.personalizedRail, ...rails]
         : rails;
 
-      for (const rail of effectiveRails) {
+      for (let rIdx = 0; rIdx < effectiveRails.length; rIdx++) {
+        const rail = effectiveRails[rIdx];
         bodyHtml += `
           <div class="section-head">
             <h2 class="section-title">${esc(rail.title)}</h2>
             <span class="section-sub">${esc(rail.sub || '')}</span>
           </div>
           <div class="rail">
-            ${rail.items.map(it => renderPosterCard(it)).join('')}
+            ${rail.items.map((it, i) => renderPosterCard(it, null, rIdx < 2 && i < 4)).join('')}
           </div>
         `;
       }
@@ -938,7 +1027,7 @@
           <span class="section-sub">${state.searchResults.length} found</span>
         </div>
         <div class="poster-grid">
-          ${state.searchResults.map(it => renderPosterCard(it)).join('')}
+          ${state.searchResults.map((it, i) => renderPosterCard(it, null, i < 6)).join('')}
         </div>
       `;
     } else {
@@ -1016,7 +1105,7 @@
           </div>
           ${state.offlineSummary.map(off => `
             <div class="history-card">
-              <img class="history-thumb" src="${esc(off.cover || '')}" referrerpolicy="no-referrer" data-open-offline-ch="${esc(off.chapterId)}"/>
+              <img class="history-thumb" src="${esc(resolvePosterSrc(off.cover || '', 180))}" data-orig-src="${esc(extractRawImgUrl(off.cover || ''))}" referrerpolicy="no-referrer" onerror="window.__mhImgErr(this)" data-open-offline-ch="${esc(off.chapterId)}"/>
               <div class="history-meta" data-open-offline-ch="${esc(off.chapterId)}">
                 <div class="chapter-name">${esc(off.seriesTitle)}</div>
                 <div class="chapter-meta">${esc(off.chapterLabel)} · ${off.pageCount} pages · ${formatMb(off.bytes)}</div>
@@ -1037,7 +1126,7 @@
           </div>
           ${state.history.map(h => `
             <div class="history-card">
-              <img class="history-thumb" src="${esc(h.series.cover || '')}" referrerpolicy="no-referrer" data-resume-series="${esc(h.seriesId)}"/>
+              <img class="history-thumb" src="${esc(resolvePosterSrc(h.series.cover || '', 180))}" data-orig-src="${esc(extractRawImgUrl(h.series.cover || ''))}" referrerpolicy="no-referrer" onerror="window.__mhImgErr(this)" data-resume-series="${esc(h.seriesId)}"/>
               <div class="history-meta" data-resume-series="${esc(h.seriesId)}">
                 <div class="chapter-name">${esc(h.series.title)}</div>
                 <div class="chapter-meta">${esc(h.chapterLabel)} · Page ${Number(h.pageIdx || 0) + 1}${h.totalPages > 1 ? `/${h.totalPages}` : ''}</div>
@@ -1085,12 +1174,13 @@
   }
 
   function renderDetailChapterRows(visible, offlineSet) {
-    const fallbackThumb = state.detail?.item?.coverThumb || state.detail?.item?.cover || '';
+    const fallbackThumb = resolvePosterSrc(state.detail?.item?.coverThumb || state.detail?.item?.cover || '', 180);
     return visible.length ? visible.map(ch => {
       const isRead = !!state.readChapters[ch.id];
       const isOffline = offlineSet.has(ch.id);
       const job = state.offlineJobs[ch.id];
-      const thumbUrl = ch.thumb || chapterThumbCache[ch.id] || fallbackThumb;
+      const thumbRaw = ch.thumb || chapterThumbCache[ch.id] || '';
+      const thumbUrl = resolvePosterSrc(thumbRaw, 180) || fallbackThumb;
       const chBtn = ch.id.startsWith('gbread:') ? '' : (
         isOffline
           ? `<button class="mini-action done" data-del-offline-ch="${esc(ch.id)}">✓ Offline</button>`
@@ -1098,7 +1188,7 @@
       );
       return `
         <div class="chapter-row ${isRead ? 'read' : ''}">
-          <img class="chapter-thumb" data-ch-thumb="${esc(ch.id)}" src="${esc(thumbUrl)}" referrerpolicy="no-referrer" loading="lazy" decoding="async" data-read-ch="${esc(ch.id)}" alt="" onerror="this.style.opacity='0.22'"/>
+          <img class="chapter-thumb" data-ch-thumb="${esc(ch.id)}" src="${esc(thumbUrl)}" data-orig-src="${esc(extractRawImgUrl(thumbRaw || fallbackThumb))}" referrerpolicy="no-referrer" loading="lazy" decoding="async" data-read-ch="${esc(ch.id)}" alt="" onerror="window.__mhImgErr(this)"/>
           <div class="chapter-info" data-read-ch="${esc(ch.id)}">
             <div class="chapter-name">${isRead ? '✓ ' : ''}${esc(ch.label)}</div>
             <div class="chapter-meta">${esc(ch.lang)} · ${esc(ch.group)}${ch.date ? ` · ${esc(ch.date)}` : ''}</div>
@@ -1129,7 +1219,10 @@
           if (url && document.body.contains(job.img) && state.detail === d) {
             saveChapterThumb(job.ch.id, url);
             job.ch.thumb = url;
-            job.img.src = url;
+            job.img.dataset.errTier = '0';
+            job.img.dataset.origSrc = extractRawImgUrl(url);
+            job.img.style.display = 'block';
+            job.img.src = resolvePosterSrc(url, 180);
             job.img.style.opacity = '1';
           }
         }).catch(() => {}).finally(() => {
@@ -1186,7 +1279,7 @@
     return `
       <div class="page">
         <section class="detail-hero">
-          ${item.cover ? `<div class="detail-backdrop" style="background-image:url('${esc(item.cover)}')"></div>` : ''}
+          ${item.cover ? `<div class="detail-backdrop" style="background-image:url('${esc(resolvePosterSrc(item.cover, 520))}')"></div>` : ''}
           <div class="detail-top-bar">
             <button class="icon-circle-btn" id="mh-detail-back" aria-label="Back">‹</button>
             <div class="badge-row">
@@ -1196,7 +1289,7 @@
             </div>
           </div>
           <div class="detail-main">
-            <img class="detail-cover" src="${esc(item.cover || '')}" referrerpolicy="no-referrer" alt="${esc(item.title)}"/>
+            <img class="detail-cover" src="${esc(resolvePosterSrc(item.cover || item.coverThumb || '', 520))}" data-orig-src="${esc(extractRawImgUrl(item.cover || item.coverThumb || ''))}" referrerpolicy="no-referrer" fetchpriority="high" decoding="async" onerror="window.__mhImgErr(this)" alt=""/>
             <div class="detail-info">
               <h1 class="detail-title">${esc(item.title)}</h1>
               <div class="detail-author">${esc(item.author || '')}${item.year ? ` · ${esc(item.year)}` : ''}</div>

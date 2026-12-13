@@ -13,6 +13,33 @@
   const BROWSER_UA = 'Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36';
   const MDX_UA = 'DownByIt-MangaHub/2.0';
 
+  function cdnPoster(rawUrl, width = 280) {
+    if (!rawUrl || typeof rawUrl !== 'string') return '';
+    if (
+      rawUrl.startsWith('data:') ||
+      rawUrl.includes('.wp.com/') ||
+      rawUrl.includes('duckduckgo.com/') ||
+      rawUrl.includes('anilist.co/')
+    ) return rawUrl;
+    const stripped = rawUrl.replace(/^https?:\/\//i, '');
+    let h = 0;
+    for (let i = 0; i < stripped.length; i++) h = (h * 31 + stripped.charCodeAt(i)) | 0;
+    const shard = Math.abs(h) % 4;
+    if (stripped.startsWith('uploads.mangadex.org/') && (stripped.endsWith('.256.jpg') || stripped.endsWith('.512.jpg'))) {
+      return `https://i${shard}.wp.com/${stripped}`;
+    }
+    if (
+      stripped.startsWith('uploads.mangadex.org/') ||
+      stripped.startsWith('archive.org/services/img/') ||
+      stripped.startsWith('temp.compsci88.com/') ||
+      stripped.startsWith('www.gutenberg.org/')
+    ) {
+      const join = stripped.includes('?') ? '&' : '?';
+      return `https://i${shard}.wp.com/${stripped}${join}w=${width}&q=84`;
+    }
+    return rawUrl;
+  }
+
   const MANGADEX_GENRES = [
     { id: 'all', name: 'All Genres' },
     { id: 'nsfw_erotica', name: '🔞 Nudity / 18+', forceAdult: 'adult', tagId: 'all', wc: '' },
@@ -144,8 +171,10 @@
     const a = m.attributes || {};
     const coverRel = (m.relationships || []).find(r => r.type === 'cover_art');
     const coverFile = coverRel?.attributes?.fileName || '';
-    const coverThumb = coverFile ? `https://uploads.mangadex.org/covers/${m.id}/${coverFile}.256.jpg` : '';
-    const coverLarge = coverFile ? `https://uploads.mangadex.org/covers/${m.id}/${coverFile}.512.jpg` : '';
+    const coverThumbRaw = coverFile ? `https://uploads.mangadex.org/covers/${m.id}/${coverFile}.256.jpg` : '';
+    const coverLargeRaw = coverFile ? `https://uploads.mangadex.org/covers/${m.id}/${coverFile}.512.jpg` : '';
+    const coverThumb = cdnPoster(coverThumbRaw, 260);
+    const coverLarge = cdnPoster(coverLargeRaw || coverThumbRaw, 520);
     const authorRel = (m.relationships || []).find(r => r.type === 'author' || r.type === 'artist');
     const authorName = authorRel?.attributes?.name || '';
     const genres = (a.tags || [])
@@ -356,8 +385,8 @@
       if (seen.has(id)) return;
       seen.add(id);
 
-      const smallThumb = `https://temp.compsci88.com/cover/small/${ulid}.webp`;
-      const normalCover = `https://temp.compsci88.com/cover/normal/${ulid}.webp`;
+      const smallThumb = cdnPoster(`https://temp.compsci88.com/cover/small/${ulid}.webp`, 260);
+      const normalCover = cdnPoster(`https://temp.compsci88.com/cover/normal/${ulid}.webp`, 480);
       const tooltipEl = a.querySelector('[data-tip]');
       const kind = tooltipEl?.getAttribute('data-tip') || (modeHint === 'manhwa' ? 'Manhwa' : (modeHint === 'comics' ? 'Comic' : 'Manga'));
       const titleText =
@@ -560,8 +589,8 @@
           mode: isAdultGroup ? 'adult' : 'comics',
           title: String(first.title || first.identifier),
           author: Array.isArray(first.creator) ? first.creator[0] : (first.creator || 'Comic Archive'),
-          coverThumb: `https://archive.org/services/img/${first.identifier}`,
-          cover: `https://archive.org/services/img/${first.identifier}`,
+          coverThumb: cdnPoster(`https://archive.org/services/img/${first.identifier}`, 260),
+          cover: cdnPoster(`https://archive.org/services/img/${first.identifier}`, 480),
           status: first.downloads ? `${Number(first.downloads).toLocaleString()} reads` : 'Issue',
           year: String(first.date || '').slice(0, 4),
           rating: isAdultGroup ? 'erotica' : 'safe',
@@ -585,8 +614,8 @@
           mode: isAdultGroup ? 'adult' : 'comics',
           title: g.title,
           author: `${g.issues.length} Issues / Volumes`,
-          coverThumb: `https://archive.org/services/img/${first.identifier}`,
-          cover: `https://archive.org/services/img/${first.identifier}`,
+          coverThumb: cdnPoster(`https://archive.org/services/img/${first.identifier}`, 260),
+          cover: cdnPoster(`https://archive.org/services/img/${first.identifier}`, 480),
           status: `${g.issues.length} Volumes`,
           year: String(first.date || '').slice(0, 4),
           rating: isAdultGroup ? 'erotica' : 'safe',
@@ -649,7 +678,7 @@
         const { iss, meta } = mRes.value;
         const server = meta.d1 || meta.server || 'archive.org';
         const dir = meta.dir || '';
-        const issThumb = `https://archive.org/services/img/${iss.id}`;
+        const issThumb = cdnPoster(`https://archive.org/services/img/${iss.id}`, 180);
 
         meta.files.forEach(f => {
           const name = String(f.name || '');
@@ -760,8 +789,8 @@
       mode: 'comics',
       title: String(m.title || identifier),
       author: Array.isArray(m.creator) ? m.creator[0] : (m.creator || 'Comic Archive'),
-      coverThumb: issThumb,
-      cover: issThumb,
+      coverThumb: cdnPoster(issThumb, 260),
+      cover: cdnPoster(issThumb, 480),
       status: downloads.length ? `${downloads.length} file(s)` : 'Digital Comic',
       year: String(m.date || '').slice(0, 4),
       rating: 'safe',
@@ -795,7 +824,7 @@
 
   function normalizeGutendexBook(b) {
     const fmts = b.formats || {};
-    const cover = fmts['image/jpeg'] || `https://www.gutenberg.org/cache/epub/${b.id}/pg${b.id}.cover.medium.jpg`;
+    const coverRaw = fmts['image/jpeg'] || `https://www.gutenberg.org/cache/epub/${b.id}/pg${b.id}.cover.medium.jpg`;
     const author = (b.authors || []).map(a => a.name).join(', ') || 'Classic Author';
     return {
       id: `gb:${b.id}`,
@@ -805,8 +834,8 @@
       mode: 'ebooks',
       title: b.title || 'Book',
       author,
-      coverThumb: cover,
-      cover,
+      coverThumb: cdnPoster(coverRaw, 260),
+      cover: cdnPoster(coverRaw, 480),
       status: `${(b.download_count || 0).toLocaleString()} reads`,
       year: '',
       rating: 'safe',
@@ -835,8 +864,8 @@
       mode: 'ebooks',
       title: String(d.title || d.identifier),
       author: Array.isArray(d.creator) ? d.creator[0] : (d.creator || 'Adult Fiction'),
-      coverThumb: `https://archive.org/services/img/${d.identifier}`,
-      cover: `https://archive.org/services/img/${d.identifier}`,
+      coverThumb: cdnPoster(`https://archive.org/services/img/${d.identifier}`, 260),
+      cover: cdnPoster(`https://archive.org/services/img/${d.identifier}`, 480),
       status: d.downloads ? `${Number(d.downloads).toLocaleString()} reads` : 'EPUB / PDF',
       year: String(d.date || '').slice(0, 4),
       rating: 'erotica',
@@ -1020,7 +1049,7 @@
       const file = atHome?.chapter?.dataSaver?.[0] || atHome?.chapter?.data?.[0];
       const seg = atHome?.chapter?.dataSaver?.[0] ? 'data-saver' : 'data';
       if (atHome?.baseUrl && atHome?.chapter?.hash && file) {
-        return `${atHome.baseUrl.replace(/\/+$/, '')}/${seg}/${atHome.chapter.hash}/${file}`;
+        return cdnPoster(`${atHome.baseUrl.replace(/\/+$/, '')}/${seg}/${atHome.chapter.hash}/${file}`, 180);
       }
     } else if (chapter.id.startsWith('wcch:')) {
       const pages = await fetchWeebCentralPages(chapter.rawId);
