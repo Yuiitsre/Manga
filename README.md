@@ -1,12 +1,12 @@
-# Manga & Comics (`Yuiitsre/Manga` v2.0.0) — DownByIt Extension
+# Manga & Comics (`Yuiitsre/Manga` v2.1.0) — DownByIt Extension
 
 Apple-inspired Manga, Manhwa, Comics, and E-Books reader and downloader extension for **DownByIt**.
 
-## Features (v2.0.0)
-- **Separated World Catalogs & Per-Category 18+ Genres:** Dedicated **Manga**, **Manhwa**, **Comics**, **18+ Mature**, and **E-Books** feeds + search powered by MangaDex v5, WeebCentral, Internet Archive Comics & Adult Erotica/Books, AniList Recommendations, and Gutendex — including explicit `18+` genres directly inside Manga, Manhwa, Comics, and Books.
-- **Organized Comic Series & Volumes:** Groups multi-volume comic runs (Invincible, Batman & DC, Spider-Man & Marvel, Image & Indie, 18+ Heavy Metal & Cherry) into clean Series collections with ordered Volumes, direct `.cbz`/`.pdf` downloads, and HD BookReader streaming.
-- **Fast Posters & Chapter Thumbnails:** Uses fast `.256.jpg` thumbnails with smooth fade-in on Discover/Search grids and displays visual page-1/volume thumbnails on every chapter row.
-- **Smart Personalization & Predictive Reader:** `"Because You Read <Title>"` personalized rails, `% Match` scores on posters, `Pick` surprise shuffle, 18-page rolling lookahead prefetcher, 55% next-chapter predictive preloader, Vertical/Manga R→L/Comic L→R modes, `IndexedDB` offline cache, Reading History, and host Light/Dark/OLED theme sync.
+## Features (v2.1.0)
+- **Clean Catalog & Safe / 18+ Rating Filter:** Dedicated **Manga**, **Manhwa**, **Comics**, and **E-Books** feeds + global search powered by MangaDex v5, WeebCentral, Internet Archive Comics & Books, AniList Recommendations, Gutendex, and OpenLibrary — with a simple green **Safe / 18+** rating toggle and clean standard genres.
+- **Multi-Language Chapters & Editions:** Automatically fetches all available translated languages across Manga, Manhwa, Comics, and E-Books and provides 1-tap language chips (`EN`, `ES`, `FR`, `JA`, `PT`, `DE`, etc.) for reading and downloading.
+- **Speed-Adaptive Quality (`Auto Speed`, `Fast Load`, `Good`, `Best HQ`):** Adapts page quality dynamically based on connection speed & live page load timing, or lets you pick Fast Load / Good / Best HQ directly.
+- **Organized Comic Series & Volumes + Fast Sharded Posters:** Groups multi-volume comics into Series collections with volume thumbnails, direct `.cbz`/`.pdf` downloads, parallel sharded poster loading (`i0..i3.wp.com` + fallback), and predictive chapter preloading.
 
 ## Install in DownByIt
 1. Open **Settings → Extensions → Enable Extensions → Add Extension**.

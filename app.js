@@ -16,17 +16,18 @@
     READ_CH: 'mh_read_chapters_v1',
     RECENT_Q: 'mh_recent_queries_v1',
     PREFS: 'mh_reader_prefs_v1',
-    FEED_CACHE: 'mh_feed_cache_v3',
+    FEED_CACHE: 'mh_feed_cache_v4',
     CH_THUMBS: 'mh_ch_thumbs_v3'
   };
 
   const DEFAULT_PREFS = {
     discoverMode: 'manga',      // manga | manhwa | comics | ebooks
-    adultMode: 'safe',          // safe | all | adult
+    adultMode: 'safe',          // safe | all
     readerMode: 'auto',         // auto | vertical | ltr | rtl
     fitMode: 'width',           // width | screen
     readerBg: 'black',          // black | dark | paper
-    quality: 'original',        // original | saver
+    quality: 'auto',            // auto | fast | good | best
+    preferredLang: 'EN',
     ebookFontPx: 17,
     ebookSerif: true
   };
@@ -38,9 +39,15 @@
     try { localStorage.setItem(key, JSON.stringify(val)); } catch (_) {}
   }
 
+  const savedPrefs = loadJson(STORAGE_KEYS.PREFS, {});
+  if (savedPrefs.discoverMode === 'adult') savedPrefs.discoverMode = 'manga';
+  if (savedPrefs.adultMode === 'adult') savedPrefs.adultMode = 'all';
+  if (savedPrefs.quality === 'original') savedPrefs.quality = 'best';
+  if (savedPrefs.quality === 'saver') savedPrefs.quality = 'fast';
+
   const state = {
     route: '#/discover',
-    prefs: { ...DEFAULT_PREFS, ...loadJson(STORAGE_KEYS.PREFS, {}) },
+    prefs: { ...DEFAULT_PREFS, ...savedPrefs },
     favorites: loadJson(STORAGE_KEYS.FAVS, []),
     history: loadJson(STORAGE_KEYS.HISTORY, []),
     readChapters: loadJson(STORAGE_KEYS.READ_CH, {}),
@@ -60,9 +67,43 @@
     offlineSummary: [],         // [{ key, seriesId, seriesTitle, cover, chapterId, chapterLabel, pageCount, bytes, savedAt }]
     offlineJobs: {},            // { [chapterId]: { progress, done, total } }
     detailStack: [],            // stack of detail states for recommendations navigation
-    detail: null,               // { item, loading, chapters, downloads, recs, sortDesc, chFilter, chChunk, synopsisExpanded, error }
+    detail: null,               // { item, loading, chapters, downloads, recs, sortDesc, chFilter, chLang, chChunk, synopsisExpanded, error }
     reader: null,               // { series, chapter, chaptersList, pages, pageUrls, pageIdx, hudVisible, loading, isEbook, ebookHtml, zoomed, error }
     objectUrls: []              // blob URLs to revoke on reader close
+  };
+
+  let measuredPageMs = 0;
+
+  function resolveEffectiveQuality(pref = state.prefs.quality) {
+    if (pref === 'fast' || pref === 'saver') return 'fast';
+    if (pref === 'good') return 'good';
+    if (pref === 'best' || pref === 'original') return 'best';
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (conn) {
+      if (conn.saveData) return 'fast';
+      const eff = String(conn.effectiveType || '').toLowerCase();
+      if (eff === 'slow-2g' || eff === '2g') return 'fast';
+      if (eff === '3g' || (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 1.5)) return 'fast';
+      if (typeof conn.downlink === 'number' && conn.downlink >= 1.5 && conn.downlink < 5) return 'good';
+    }
+    if (measuredPageMs > 2300) return 'fast';
+    if (measuredPageMs > 1100) return 'good';
+    return 'best';
+  }
+
+  function qualityShortLabel(pref = state.prefs.quality) {
+    if (pref === 'fast' || pref === 'saver') return 'Fast Load';
+    if (pref === 'good') return 'Good';
+    if (pref === 'best' || pref === 'original') return 'Best HQ';
+    const eff = resolveEffectiveQuality('auto');
+    return `Auto · ${eff === 'fast' ? 'Fast' : (eff === 'good' ? 'Good' : 'Best')}`;
+  }
+
+  window.__mhPageTiming = function (t0) {
+    const dt = Date.now() - Number(t0 || Date.now());
+    if (dt > 0 && dt < 20000) {
+      measuredPageMs = measuredPageMs ? Math.round(measuredPageMs * 0.6 + dt * 0.4) : dt;
+    }
   };
 
   const preloadedChapterPages = new Map();
@@ -365,7 +406,7 @@
     render();
 
     try {
-      const pageList = await window.MangaHubSources.fetchChapterPages(chapter, 'original');
+      const pageList = await window.MangaHubSources.fetchChapterPages(chapter, resolveEffectiveQuality());
       if (!pageList.length) {
         delete state.offlineJobs[chapter.id];
         toast('No pages found to cache');
@@ -383,9 +424,12 @@
         while (cursor < pageList.length) {
           const i = cursor++;
           const pg = pageList[i];
-          const url = proxyImg(pg.url, pg.referer);
-          const resp = await fetch(url);
-          if (!resp.ok) throw new Error('Page fetch error');
+          let resp = await fetch(pg.url, { referrerPolicy: 'no-referrer' }).catch(() => null);
+          if (!resp || !resp.ok) {
+            const fbUrl = proxyImg(pg.rawUrl || pg.url, pg.referer);
+            resp = await fetch(fbUrl);
+          }
+          if (!resp || !resp.ok) throw new Error('Page fetch error');
           const b = await resp.blob();
           blobs[i] = b;
           totalBytes += b.size;
@@ -585,6 +629,7 @@
       recs: [],
       sortDesc: true,
       chFilter: '',
+      chLang: 'ALL',
       chChunk: 0,
       synopsisExpanded: false,
       error: null
@@ -601,9 +646,34 @@
           det.item = { ...item, ...detailData.item };
           det.chapters = detailData.chapters || [];
           det.downloads = detailData.downloads || [];
+          const langs = Array.from(new Set(det.chapters.map(c => c.lang).filter(Boolean)));
+          if (langs.length > 1) {
+            det.chLang = langs.includes(state.prefs.preferredLang) ? state.prefs.preferredLang : (langs.includes('EN') ? 'EN' : langs[0]);
+          } else {
+            det.chLang = 'ALL';
+          }
         }
         det.loading = false;
         render();
+        // Background pre-warm first chapter pages so tapping Read feels instant
+        if (det.chapters.length && !det.chapters[0].id.startsWith('gbread:')) {
+          const hist = state.history.find(h => h.seriesId === det.item.id);
+          const filtered = det.chLang === 'ALL' ? det.chapters : det.chapters.filter(c => c.lang === det.chLang);
+          const pool = filtered.length ? filtered : det.chapters;
+          const asc = [...pool].sort((a, b) => (a.num || 0) - (b.num || 0));
+          const firstCh = (hist && det.chapters.find(c => c.id === hist.chapterId)) || asc[0];
+          if (firstCh && !preloadedChapterPages.has(firstCh.id)) {
+            setTimeout(() => {
+              if (state.detail !== det || state.reader) return;
+              window.MangaHubSources.fetchChapterPages(firstCh, resolveEffectiveQuality()).then(pgs => {
+                if (pgs && pgs.length) {
+                  preloadedChapterPages.set(firstCh.id, pgs);
+                  for (let i = 0; i < Math.min(4, pgs.length); i++) warmSingleImage(pgs[i]);
+                }
+              }).catch(() => {});
+            }, 220);
+          }
+        }
       });
 
       const recsPromise = window.MangaHubSources.fetchRecommendationsForItem(item).then((recs) => {
@@ -694,9 +764,10 @@
       }
 
       const cachedPages = preloadedChapterPages.get(chapter.id);
+      const effQ = resolveEffectiveQuality();
       const pages = cachedPages && cachedPages.length
         ? cachedPages
-        : await window.MangaHubSources.fetchChapterPages(chapter, state.prefs.quality);
+        : await window.MangaHubSources.fetchChapterPages(chapter, effQ);
       if (!state.reader) return;
       if (!pages.length) {
         state.reader.loading = false;
@@ -758,7 +829,7 @@
     if (!nextCh || preloadedChapterPages.has(nextCh.id)) return;
     preloadedChapterPages.set(nextCh.id, []); // mark in-flight
     try {
-      const nextPages = await window.MangaHubSources.fetchChapterPages(nextCh, state.prefs.quality);
+      const nextPages = await window.MangaHubSources.fetchChapterPages(nextCh, resolveEffectiveQuality());
       if (nextPages && nextPages.length) {
         preloadedChapterPages.set(nextCh.id, nextPages);
         for (let i = 0; i < Math.min(6, nextPages.length); i++) warmSingleImage(nextPages[i]);
@@ -874,16 +945,13 @@
   }
 
   function getGenresForMode(mode) {
-    if (mode === 'adult') return window.MangaHubSources.ADULT_GENRES;
     if (mode === 'comics') return window.MangaHubSources.COMIC_GENRES;
     if (mode === 'ebooks') return window.MangaHubSources.EBOOK_GENRES;
     return window.MangaHubSources.MANGADEX_GENRES;
   }
 
   function renderAdultPillLabel() {
-    if (state.prefs.adultMode === 'all') return '18+ On';
-    if (state.prefs.adultMode === 'adult') return 'Adult Only';
-    return 'Safe';
+    return state.prefs.adultMode === 'all' ? '18+' : 'Safe';
   }
 
   function buildDiscoverBodyHtml() {
@@ -986,25 +1054,24 @@
       <div class="page">
         <header class="top-header">
           <div class="header-row">
-            <h1 class="brand-title">${mode === 'ebooks' ? 'E-Books' : (mode === 'adult' ? '18+ Mature' : (mode === 'comics' ? 'Comics' : (mode === 'manhwa' ? 'Manhwa' : 'Manga')))}</h1>
+            <h1 class="brand-title">${mode === 'ebooks' ? 'E-Books' : (mode === 'comics' ? 'Comics' : (mode === 'manhwa' ? 'Manhwa' : 'Manga'))}</h1>
             <div style="display:flex;gap:6px;align-items:center">
               <button class="chip" id="mh-surprise-pick" title="Random Pick">Pick</button>
-              <button class="chip ${state.prefs.adultMode !== 'safe' || mode === 'adult' ? 'adult-active' : ''}" id="mh-cycle-adult" title="Cycle Content Rating">
-                ${esc(mode === 'adult' ? '18+ Only' : renderAdultPillLabel())}
+              <button class="chip ${state.prefs.adultMode === 'all' ? 'adult-active' : ''}" id="mh-cycle-adult" title="Content Rating Filter">
+                ${esc(renderAdultPillLabel())}
               </button>
             </div>
           </div>
-          <div class="seg-bar">
+          <div class="seg-bar four-col">
             <button class="seg-btn ${mode === 'manga' ? 'active' : ''}" data-discover-mode="manga">Manga</button>
             <button class="seg-btn ${mode === 'manhwa' ? 'active' : ''}" data-discover-mode="manhwa">Manhwa</button>
             <button class="seg-btn ${mode === 'comics' ? 'active' : ''}" data-discover-mode="comics">Comics</button>
-            <button class="seg-btn adult-tab ${mode === 'adult' ? 'active' : ''}" data-discover-mode="adult">18+</button>
             <button class="seg-btn ${mode === 'ebooks' ? 'active' : ''}" data-discover-mode="ebooks">Books</button>
           </div>
         </header>
         <div class="chip-row">
           ${genres.map(g => `
-            <button class="chip ${g.forceAdult ? 'adult-chip' : ''} ${state.discoverGenre === g.id ? 'active' : ''}" data-discover-genre="${esc(g.id)}">${esc(g.name)}</button>
+            <button class="chip ${state.discoverGenre === g.id ? 'active' : ''}" data-discover-genre="${esc(g.id)}">${esc(g.name)}</button>
           `).join('')}
         </div>
         <div id="mh-discover-body">${bodyHtml}</div>
@@ -1055,7 +1122,7 @@
         <header class="top-header">
           <div class="header-row">
             <h1 class="brand-title">Search</h1>
-            <button class="chip ${state.prefs.adultMode !== 'safe' ? 'adult-active' : ''}" id="mh-cycle-adult">${esc(renderAdultPillLabel())}</button>
+            <button class="chip ${state.prefs.adultMode === 'all' ? 'adult-active' : ''}" id="mh-cycle-adult">${esc(renderAdultPillLabel())}</button>
           </div>
           <div class="search-box-wrap">
             <div class="search-input-shell">
@@ -1064,12 +1131,11 @@
             </div>
             <button class="btn-primary" id="mh-search-go">Go</button>
           </div>
-          <div class="seg-bar" style="grid-template-columns: repeat(6, 1fr)">
+          <div class="seg-bar">
             <button class="seg-btn ${state.searchMode === 'all' ? 'active' : ''}" data-search-mode="all">All</button>
             <button class="seg-btn ${state.searchMode === 'manga' ? 'active' : ''}" data-search-mode="manga">Manga</button>
             <button class="seg-btn ${state.searchMode === 'manhwa' ? 'active' : ''}" data-search-mode="manhwa">Manhwa</button>
             <button class="seg-btn ${state.searchMode === 'comics' ? 'active' : ''}" data-search-mode="comics">Comics</button>
-            <button class="seg-btn adult-tab ${state.searchMode === 'adult' ? 'active' : ''}" data-search-mode="adult">18+</button>
             <button class="seg-btn ${state.searchMode === 'ebooks' ? 'active' : ''}" data-search-mode="ebooks">Books</button>
           </div>
         </header>
@@ -1078,7 +1144,7 @@
             const label = src === 'all' ? 'All Sources' : (src === 'mangadex' ? 'MangaDex' : (src === 'weebcentral' ? 'WeebCentral' : 'Archive Comics'));
             return `<button class="chip ${state.searchSource === src ? 'active' : ''}" data-search-src="${src}">${label}</button>`;
           }).join('')}
-          ${genres.slice(1, 10).map(g => `<button class="chip ${g.forceAdult ? 'adult-chip' : ''} ${state.searchGenre === g.id ? 'active' : ''}" data-search-genre="${esc(g.id)}">${esc(g.name)}</button>`).join('')}
+          ${genres.slice(1, 10).map(g => `<button class="chip ${state.searchGenre === g.id ? 'active' : ''}" data-search-genre="${esc(g.id)}">${esc(g.name)}</button>`).join('')}
         </div>
         ${resultsHtml}
       </div>
@@ -1158,7 +1224,10 @@
   const CH_PAGE_SIZE = 60;
 
   function getDetailChapterWindow(d) {
-    const sorted = [...(d.chapters || [])];
+    const byLang = (!d.chLang || d.chLang === 'ALL')
+      ? [...(d.chapters || [])]
+      : (d.chapters || []).filter(c => c.lang === d.chLang);
+    const sorted = byLang.length ? byLang : [...(d.chapters || [])];
     if (!d.sortDesc) sorted.reverse();
     const filtered = d.chFilter.trim()
       ? sorted.filter(c => c.label.toLowerCase().includes(d.chFilter.trim().toLowerCase()))
@@ -1276,6 +1345,14 @@
     const primaryLabel = histEntry ? `▶ Resume ${histEntry.chapterLabel.slice(0, 18)}` : (d.chapters.length ? '▶ Start Reading' : (d.loading ? 'Loading Chapters…' : 'Open Mirror'));
     const synLong = item.synopsis && item.synopsis.length > 180;
 
+    const langCounts = {};
+    for (const c of (d.chapters || [])) {
+      if (c.lang) langCounts[c.lang] = (langCounts[c.lang] || 0) + 1;
+    }
+    const availLangs = Object.keys(langCounts);
+    const visibleDownloads = (d.downloads || []).filter(dl => !d.chLang || d.chLang === 'ALL' || !dl.lang || dl.lang === d.chLang);
+    const dlList = visibleDownloads.length ? visibleDownloads : (d.downloads || []);
+
     return `
       <div class="page">
         <section class="detail-hero">
@@ -1285,7 +1362,7 @@
             <div class="badge-row">
               <span class="pill-badge">${esc(item.kind || 'Manga')}</span>
               <span class="pill-badge neutral">${esc(item.source)}</span>
-              ${item.isAdult ? '<span class="pill-badge rose">18+</span>' : ''}
+              ${item.isAdult ? '<span class="pill-badge green">18+</span>' : ''}
             </div>
           </div>
           <div class="detail-main">
@@ -1296,6 +1373,7 @@
               <div class="badge-row">
                 ${item.status ? `<span class="pill-badge green">${esc(item.status)}</span>` : ''}
                 ${item.score ? `<span class="pill-badge orange">${esc(item.score)}</span>` : ''}
+                ${availLangs.length > 1 ? `<span class="pill-badge">${availLangs.length} Languages</span>` : ''}
               </div>
               <div class="badge-row" style="margin-top:2px">
                 ${(item.genres || []).slice(0, 4).map(g => `<button class="genre-pill-btn" data-jump-genre="${esc(g)}">${esc(g)}</button>`).join('')}
@@ -1315,34 +1393,52 @@
           ` : ''}
         </section>
 
-        ${d.downloads && d.downloads.length ? `
+        ${dlList.length ? `
           <div class="section-head">
             <h2 class="section-title">Direct File Downloads</h2>
             <span class="section-sub">High-Speed DownByIt</span>
           </div>
           <div class="chapter-list">
-            ${d.downloads.slice(0, 6).map((dl, idx) => `
+            ${dlList.slice(0, 8).map((dl) => {
+              const rawIdx = d.downloads.indexOf(dl);
+              return `
               <div class="chapter-row">
                 <div class="chapter-info">
                   <div class="chapter-name">${esc(dl.label)}</div>
-                  <div class="chapter-meta">${esc(dl.ext)}${dl.size ? ` · ${esc(dl.size)}` : ''}</div>
+                  <div class="chapter-meta">${esc(dl.ext)}${dl.lang ? ` · ${esc(dl.lang)}` : ''}${dl.size ? ` · ${esc(dl.size)}` : ''}</div>
                 </div>
-                <button class="btn-primary" style="padding:7px 12px;font-size:12px" data-native-dl="${idx}">Download</button>
-              </div>
-            `).join('')}
+                <button class="btn-primary" style="padding:7px 12px;font-size:12px" data-native-dl="${rawIdx}">Download</button>
+              </div>`;
+            }).join('')}
           </div>
         ` : ''}
 
         <div class="chapter-toolbar">
           <div>
             <strong style="font-size:18px">Chapters (${d.chapters.length})</strong>
-            <div style="font-size:11.5px;color:var(--label3)">Quality: ${state.prefs.quality === 'original' ? 'Max Lossless Quality' : 'Data Saver'}</div>
+            <div style="font-size:11.5px;color:var(--label3)">Quality: ${esc(qualityShortLabel())}</div>
           </div>
           <div style="display:flex;gap:6px">
             ${d.chapters.length && !d.chapters[0].id.startsWith('gbread:') ? '<button class="mini-action" id="mh-dl-next5">↓ Save 5</button>' : ''}
             <button class="mini-action" id="mh-sort-chapters">${d.sortDesc ? 'Newest ↓' : 'Oldest ↑'}</button>
           </div>
         </div>
+
+        <div class="quality-pill-group">
+          ${[
+            { k: 'auto', label: 'Auto Speed' },
+            { k: 'fast', label: 'Fast Load' },
+            { k: 'good', label: 'Good' },
+            { k: 'best', label: 'Best HQ' }
+          ].map(q => `<button class="chip lang-chip ${state.prefs.quality === q.k ? 'active' : ''}" data-set-quality="${q.k}">${q.label}</button>`).join('')}
+        </div>
+
+        ${availLangs.length > 1 ? `
+          <div class="chip-row" style="padding-top:2px;padding-bottom:6px">
+            <button class="chip lang-chip ${d.chLang === 'ALL' ? 'active' : ''}" data-ch-lang="ALL">All (${d.chapters.length})</button>
+            ${availLangs.map(ln => `<button class="chip lang-chip ${d.chLang === ln ? 'active' : ''}" data-ch-lang="${esc(ln)}">${esc(ln)} (${langCounts[ln]})</button>`).join('')}
+          </div>
+        ` : ''}
 
         ${totalChunks > 1 ? `
           <div class="chip-row" style="padding-top:2px;padding-bottom:8px">
@@ -1401,8 +1497,9 @@
         <div class="reader-vertical ${fitCls}" id="mh-reader-scroll">
           ${r.pageUrls.map((pg, idx) => `
             <img id="mh-page-${idx}" src="${esc(pg.url)}" referrerpolicy="no-referrer" loading="lazy"
-                 data-page-idx="${idx}"
-                 onerror="if(!this.dataset.proxied){this.dataset.proxied='1';this.src='${esc(proxyImg(pg.url, pg.referer))}'}" />
+                 data-page-idx="${idx}" data-t0="${Date.now()}"
+                 onload="window.__mhPageTiming(this.dataset.t0)"
+                 onerror="if(!this.dataset.proxied){this.dataset.proxied='1';this.src='${esc(proxyImg(pg.rawUrl || pg.url, pg.referer))}'}" />
           `).join('')}
           <div style="padding:28px 16px 110px;display:flex;gap:10px;justify-content:center;width:100%">
             <button class="btn-secondary" id="mh-ch-prev">← Prev Chapter</button>
@@ -1414,8 +1511,9 @@
       const pg = r.pageUrls[r.pageIdx] || r.pageUrls[0];
       stageHtml = `
         <div class="reader-paged" id="mh-paged-zone">
-          <img class="${r.zoomed ? 'zoomed' : ''}" src="${esc(pg.url)}" referrerpolicy="no-referrer"
-               onerror="if(!this.dataset.proxied){this.dataset.proxied='1';this.src='${esc(proxyImg(pg.url, pg.referer))}'}" />
+          <img class="${r.zoomed ? 'zoomed' : ''}" src="${esc(pg.url)}" referrerpolicy="no-referrer" data-t0="${Date.now()}"
+               onload="window.__mhPageTiming(this.dataset.t0)"
+               onerror="if(!this.dataset.proxied){this.dataset.proxied='1';this.src='${esc(proxyImg(pg.rawUrl || pg.url, pg.referer))}'}" />
         </div>
       `;
     }
@@ -1438,7 +1536,7 @@
         <button class="reader-pill ${mode === 'rtl' ? 'active' : ''}" data-rmode="rtl">Manga R→L</button>
         <button class="reader-pill ${mode === 'ltr' ? 'active' : ''}" data-rmode="ltr">Comic L→R</button>
         <button class="reader-pill" id="mh-cycle-fit">${state.prefs.fitMode === 'width' ? 'Fit Width' : 'Fit Screen'}</button>
-        <button class="reader-pill" id="mh-toggle-quality">${state.prefs.quality === 'original' ? 'Max HQ' : 'Saver'}</button>
+        <button class="reader-pill" id="mh-toggle-quality">${esc(qualityShortLabel())}</button>
         <button class="reader-pill" id="mh-cycle-bg">${esc(state.prefs.readerBg)}</button>
       </div>
       <div class="reader-controls-row">
@@ -1550,7 +1648,7 @@
       return;
     }
 
-    const el = t.closest('[data-discover-mode], [data-discover-genre], [data-open-item], [data-resume-series], [data-search-mode], [data-search-src], [data-search-genre], [data-quick-search], [data-lib-sub], [data-del-history], [data-del-offline-ch], [data-open-offline-ch], [data-read-ch], [data-dl-ch], [data-native-dl], [data-rmode], [data-ch-chunk], [data-jump-genre], button');
+    const el = t.closest('[data-discover-mode], [data-discover-genre], [data-open-item], [data-resume-series], [data-search-mode], [data-search-src], [data-search-genre], [data-quick-search], [data-lib-sub], [data-del-history], [data-del-offline-ch], [data-open-offline-ch], [data-read-ch], [data-dl-ch], [data-native-dl], [data-rmode], [data-ch-chunk], [data-ch-lang], [data-set-quality], [data-jump-genre], button');
     if (!el) return;
 
     if (el.id === 'mh-surprise-pick') {
@@ -1565,8 +1663,7 @@
     }
 
     if (el.id === 'mh-cycle-adult') {
-      const seq = ['safe', 'all', 'adult'];
-      state.prefs.adultMode = seq[(seq.indexOf(state.prefs.adultMode) + 1) % seq.length];
+      state.prefs.adultMode = state.prefs.adultMode === 'safe' ? 'all' : 'safe';
       saveJson(STORAGE_KEYS.PREFS, state.prefs);
       if (state.route === '#/discover') loadDiscover(true);
       else if (state.route === '#/search' && state.searchDone) runSearch();
@@ -1677,6 +1774,24 @@
     if (el.id === 'mh-detail-back') { closeDetail(); return; }
     if (el.id === 'mh-toggle-syn' && state.detail) { state.detail.synopsisExpanded = !state.detail.synopsisExpanded; render(); return; }
     if (el.dataset.chChunk != null && state.detail) { state.detail.chChunk = Number(el.dataset.chChunk); render(); return; }
+    if (el.dataset.chLang && state.detail) {
+      state.detail.chLang = el.dataset.chLang;
+      state.detail.chChunk = 0;
+      if (el.dataset.chLang !== 'ALL') {
+        state.prefs.preferredLang = el.dataset.chLang;
+        saveJson(STORAGE_KEYS.PREFS, state.prefs);
+      }
+      render();
+      return;
+    }
+    if (el.dataset.setQuality) {
+      state.prefs.quality = el.dataset.setQuality;
+      saveJson(STORAGE_KEYS.PREFS, state.prefs);
+      preloadedChapterPages.clear();
+      toast(`Quality: ${qualityShortLabel()}`);
+      render();
+      return;
+    }
     if (el.dataset.jumpGenre && state.detail) {
       const gName = el.dataset.jumpGenre;
       state.detail = null;
@@ -1700,15 +1815,21 @@
       return;
     }
     if (el.id === 'mh-primary-read' && state.detail?.chapters?.length) {
+      const lang = state.detail.chLang;
+      const pool = (!lang || lang === 'ALL') ? state.detail.chapters : state.detail.chapters.filter(c => c.lang === lang);
+      const activeList = pool.length ? pool : state.detail.chapters;
       const hist = state.history.find(h => h.seriesId === state.detail.item.id);
-      const asc = [...state.detail.chapters].sort((a, b) => (a.num || 0) - (b.num || 0));
-      const ch = (hist && state.detail.chapters.find(c => c.id === hist.chapterId)) || asc[0];
-      openChapterReader(ch, state.detail.item, state.detail.chapters, hist && ch.id === hist.chapterId ? hist.pageIdx : 0);
+      const asc = [...activeList].sort((a, b) => (a.num || 0) - (b.num || 0));
+      const ch = (hist && activeList.find(c => c.id === hist.chapterId)) || asc[0];
+      openChapterReader(ch, state.detail.item, activeList, hist && ch.id === hist.chapterId ? hist.pageIdx : 0);
       return;
     }
     if (el.dataset.readCh && state.detail) {
       const ch = state.detail.chapters.find(c => c.id === el.dataset.readCh);
-      if (ch) openChapterReader(ch, state.detail.item, state.detail.chapters, 0);
+      const lang = state.detail.chLang;
+      const pool = (!lang || lang === 'ALL') ? state.detail.chapters : state.detail.chapters.filter(c => c.lang === lang);
+      const activeList = pool.length ? pool : state.detail.chapters;
+      if (ch) openChapterReader(ch, state.detail.item, activeList, 0);
       return;
     }
     if (el.dataset.dlCh) {
@@ -1749,9 +1870,11 @@
       return;
     }
     if (el.id === 'mh-toggle-quality' && state.reader) {
-      state.prefs.quality = state.prefs.quality === 'original' ? 'saver' : 'original';
+      const seq = ['auto', 'fast', 'good', 'best'];
+      state.prefs.quality = seq[(seq.indexOf(state.prefs.quality) + 1) % seq.length];
       saveJson(STORAGE_KEYS.PREFS, state.prefs);
-      toast(`Quality: ${state.prefs.quality === 'original' ? 'Max Original' : 'Data Saver'}`);
+      preloadedChapterPages.clear();
+      toast(`Quality: ${qualityShortLabel()}`);
       openChapterReader(state.reader.chapter, state.reader.series, state.reader.chaptersList, state.reader.pageIdx);
       return;
     }

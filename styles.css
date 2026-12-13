@@ -206,10 +206,24 @@ button, input, select {
 }
 
 .chip.adult-active {
-  background: var(--rose);
+  background: var(--green);
   color: #FFFFFF;
   border-color: transparent;
 }
+
+.chip.lang-chip {
+  font-size: 11.5px;
+  padding: 5px 11px;
+}
+
+.quality-pill-group {
+  display: flex;
+  gap: 5px;
+  padding: 2px 16px 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.quality-pill-group::-webkit-scrollbar { display: none; }
 
 /* Sections & Carousels */
 .section-head {
@@ -436,7 +450,7 @@ button, input, select {
   backdrop-filter: blur(8px);
 }
 
-.poster-tag.adult { background: rgba(255, 55, 95, 0.9); }
+.poster-tag.adult { background: rgba(40, 167, 69, 0.92); color: #FFFFFF; }
 
 .poster-score {
   position: absolute;
